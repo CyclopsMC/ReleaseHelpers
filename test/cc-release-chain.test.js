@@ -194,6 +194,18 @@ test('starts at the given version', () => {
   assert.strictEqual(changelog('mc21-lts', '1.21.1-2.0.1'), `${HEADER}Fixes:\n* Fix crash\n`);
 });
 
+test('makes the upmerge commit without opening an editor', () => {
+  setup();
+  const gitEditor = sb.path('tools', 'git-editor');
+  sb.write(gitEditor, '#!/bin/sh\necho "git-editor $1" >> "$CC_TEST_LOG"\nexit 1\n');
+  fs.chmodSync(gitEditor, 0o755);
+  // GIT_MERGE_AUTOEDIT=yes makes git open the editor, as it does in a terminal.
+  const r = chain(['ModA', '1.21-lts'], 'y\n\n', { GIT_MERGE_AUTOEDIT: 'yes', GIT_EDITOR: gitEditor });
+  assert.strictEqual(r.code, 0, r.out + r.err);
+  assert.ok(!log().includes('git-editor'), log());
+  assert.match(sb.git(sb.path('mc21-lts', 'ModA'), 'log', '--format=%s', '-2'), /\nMerge remote-tracking branch 'origin\/master-1\.20-lts' into master-1\.21-lts\n$/);
+});
+
 test('asks before pushing with --confirm, and continues after a no', () => {
   setup();
   // Start, bump 1.20, then say no at the final confirmation.

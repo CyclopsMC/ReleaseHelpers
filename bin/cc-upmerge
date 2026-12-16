@@ -11,4 +11,4 @@ fi
 
 prevbranch=$(cat ../.upmerge-src-branch)
 git fetch origin $prevbranch
-git merge origin/$prevbranch
+git merge --no-edit origin/$prevbranch
