@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { createSandbox } = require('./helpers');
-const { commitBuild } = require('../bin/lib/github');
+const { commitBuild, branchBuilds } = require('../bin/lib/github');
 const { withVersion, setProp, depKey, changedProps } = require('../bin/lib/props');
 
 const HEADER = "As always, don't forget to backup your world before updating!\n\n";
@@ -337,21 +337,30 @@ test('only upmerges a mod without releases, like a compat mod', () => {
   assert.match(r.out, /1\.21-lts {2}upmerge pushed \(this mod is only upmerged, it has no releases\), build ok, review: no changes\n/);
 });
 
-// Stand-in for GitHub's GraphQL API, in its own process as the chain runs synchronously: answers
-// for the commits of a branch from a JSON file ({ branch: [commit] }), and logs the queries.
+// Stand-in for GitHub's REST API, in its own process as the chain runs synchronously: answers
+// for the commits of a branch and their runs from a JSON file ({ branch: [{ oid, runs }] }), and
+// logs the requests.
 const GITHUB = `const fs = require('fs');
 const file = process.argv[2];
 require('http').createServer((req, res) => {
-  let body = '';
-  req.on('data', d => { body += d; });
-  req.on('end', () => {
-    const { query } = JSON.parse(body);
-    fs.appendFileSync(file + '.log', query + '\\n');
-    const branch = /refs\\/heads\\/([^"]+)/.exec(query)[1];
-    const nodes = JSON.parse(fs.readFileSync(file, 'utf8'))[branch] || [];
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ data: { repository: { ref: { target: { history: { nodes } } } } } }));
-  });
+  fs.appendFileSync(file + '.log', req.url + '\\n');
+  const url = new URL(req.url, 'http://localhost');
+  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const runs = Object.entries(data).flatMap(([branch, commits]) => commits
+    .flatMap(c => (c.runs || []).map(r => ({ ...r, head_sha: c.oid, head_branch: branch }))))
+    .map((r, i) => ({ ...r, id: i + 1 }));
+  let body;
+  if (url.pathname.endsWith('/commits')) {
+    const commits = data[url.searchParams.get('sha')];
+    if (!commits) { res.writeHead(404); return res.end('{}'); }
+    body = commits.map(c => ({ sha: c.oid }));
+  } else if (url.pathname.endsWith('/actions/runs')) {
+    body = { workflow_runs: runs.filter(r => r.head_branch === url.searchParams.get('branch')).map(({ jobs, ...r }) => r) };
+  } else {
+    body = { jobs: runs.find(r => r.id === Number(/runs\\/(\\d+)\\/jobs/.exec(url.pathname)[1])).jobs };
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(body));
 }).listen(0, '127.0.0.1', function () { console.log(this.address().port); });
 `;
 
@@ -372,11 +381,13 @@ async function startGithub(builds) {
 }
 
 // A push run of CI, with its Maven step.
-const ciRun = (runNumber, maven = 'SUCCESS', status = 'COMPLETED') => ({
+const ciRun = (runNumber, maven = 'success', status = 'completed') => ({
+  run_number: runNumber,
+  event: 'push',
+  name: 'CI',
   status,
-  conclusion: status === 'COMPLETED' ? 'SUCCESS' : null,
-  workflowRun: { runNumber, event: 'push', workflow: { name: 'CI' } },
-  checkRuns: { nodes: [{ steps: { nodes: [{ name: 'Build', conclusion: 'SUCCESS' }, { name: 'Deploy to Maven', conclusion: maven }] } }] },
+  conclusion: status === 'completed' ? 'success' : null,
+  jobs: [{ steps: [{ name: 'Build', conclusion: 'success' }, { name: 'Deploy to Maven', conclusion: maven }] }],
 });
 
 // ModA (without releases) depends on Mod-Compat, which gets a Maven build on every push. On 1.20,
@@ -419,7 +430,7 @@ const originProps = branch => sb.git(sb.path('origin', 'ModA.git'), 'show', `${b
 test("sets a dependency that the version below updated to this version's own build of it", async () => {
   const compatHead = setupCompat();
   const github = await startGithub({
-    'master-1.21-lts': [{ oid: compatHead, checkSuites: { nodes: [ciRun(13)] } }],
+    'master-1.21-lts': [{ oid: compatHead, runs: [ciRun(13)] }],
   });
   try {
     // Start, set Mod-Compat's build (default), continue without JEI (default), push the upmerge.
@@ -427,7 +438,7 @@ test("sets a dependency that the version below updated to this version's own bui
     assert.strictEqual(r.code, 0, r.out + r.err);
     assert.match(r.out, /origin\/master-1\.20-lts updated Mod-Compat: modcompat_version 1\.20\.1-1\.0\.0-10 -> 1\.20\.1-1\.0\.0-12\./);
     assert.match(r.out, /The newest build of Mod-Compat for master-1\.21-lts is 1\.0\.0-13 \(/);
-    assert.match(github.queries(), /repository\(owner: "Test", name: "Mod-Compat"\)/);
+    assert.match(github.queries(), /^\/repos\/Test\/Mod-Compat\/commits\?sha=master-1\.21-lts&/m);
     // The format of this version stays; other changes are shown, not carried over.
     assert.strictEqual(originProps('master-1.21-lts'), props('1.21.1', '2.0.0') + 'modcompat_version=1.21.1-neoforge:1.0.0-13\njei_version=19.5\n');
     assert.match(r.out, /\n {2}jei_version: 15\.1 -> 15\.2\n/);
@@ -446,7 +457,7 @@ test("sets a dependency that the version below updated to this version's own bui
 test("warns when the dependency's build doesn't have the upmerge yet, and takes a typed value", async () => {
   const compatHead = setupCompat({ compatUpmerged: false });
   const github = await startGithub({
-    'master-1.21-lts': [{ oid: compatHead, checkSuites: { nodes: [ciRun(11)] } }],
+    'master-1.21-lts': [{ oid: compatHead, runs: [ciRun(11)] }],
   });
   try {
     // Start, enter a value, continue without JEI, push the upmerge.
@@ -462,14 +473,44 @@ test("warns when the dependency's build doesn't have the upmerge yet, and takes 
 });
 
 test('tells which CI run published a build', () => {
-  const scheduled = { ...ciRun(14), workflowRun: { runNumber: 14, event: 'schedule', workflow: { name: 'Crowdin' } } };
+  const scheduled = { ...ciRun(14), event: 'schedule', name: 'Crowdin' };
   assert.deepStrictEqual(commitBuild([ciRun(13), scheduled]), { running: false, build: 13 });
   // A CI that skips publishing, as for "Bump mod version" commits.
-  assert.deepStrictEqual(commitBuild([ciRun(13, 'SKIPPED')]), { running: false, build: null });
-  assert.deepStrictEqual(commitBuild([ciRun(15, null, 'IN_PROGRESS')]), { running: true, build: null });
+  assert.deepStrictEqual(commitBuild([ciRun(13, 'skipped')]), { running: false, build: null });
+  assert.deepStrictEqual(commitBuild([ciRun(15, null, 'in_progress')]), { running: true, build: null });
   // Without a Maven step: a successful CI run.
-  const plain = { ...ciRun(16), checkRuns: { nodes: [{ steps: { nodes: [{ name: 'Build', conclusion: 'SUCCESS' }] } }] } };
+  const plain = { ...ciRun(16), jobs: [{ steps: [{ name: 'Build', conclusion: 'success' }] }] };
   assert.deepStrictEqual(commitBuild([plain]), { running: false, build: 16 });
+});
+
+test('looks up builds newest first, from pushes to the branch, up to the first published one', async () => {
+  sb = createSandbox('cc-release-chain-test-');
+  const github = await startGithub({
+    'master-26': [
+      { oid: 'c4', runs: [] },
+      { oid: 'c3', runs: [ciRun(21, 'failure')] },
+      { oid: 'c2', runs: [ciRun(20)] },
+      { oid: 'c1', runs: [ciRun(18)] },
+    ],
+  });
+  const api = process.env.CC_HELPERS_GITHUB_API;
+  process.env.CC_HELPERS_GITHUB_API = github.env.CC_HELPERS_GITHUB_API;
+  try {
+    assert.deepStrictEqual(await branchBuilds({ owner: 'Test', name: 'Mod', branch: 'master-26' }, 'secret'), [
+      { oid: 'c4', running: false, build: null },
+      { oid: 'c3', running: false, build: null },
+      { oid: 'c2', running: false, build: 20 },
+    ]);
+    const requests = github.queries().split('\n').filter(Boolean);
+    assert.ok(requests.includes('/repos/Test/Mod/actions/runs?branch=master-26&event=push&per_page=50'), requests.join('\n'));
+    // The run of c1 isn't looked at.
+    assert.strictEqual(requests.filter(r => r.endsWith('/jobs?per_page=100')).length, 2);
+    await assert.rejects(branchBuilds({ owner: 'Test', name: 'Mod', branch: 'master-27' }, 'secret'), /^Error: Test\/Mod has no branch master-27$/);
+  } finally {
+    github.stop();
+    if (api === undefined) delete process.env.CC_HELPERS_GITHUB_API;
+    else process.env.CC_HELPERS_GITHUB_API = api;
+  }
 });
 
 test('reads and writes the properties that name dependencies', () => {

@@ -14,6 +14,8 @@ const ACTIONS_APP_ID = 15368;
 const SUITE_PAGES = 5;
 const ACTIONS_CACHE_MS = 10 * 60000;
 const BUILD_COMMITS = 5;
+// Newest push runs of a branch to match with its commits.
+const BUILD_RUNS = 50;
 
 function apiUrl() {
   return process.env.CC_HELPERS_GITHUB_API || 'https://api.github.com/graphql';
@@ -41,19 +43,24 @@ function githubToken() {
   return cachedToken;
 }
 
-function post(url, token, body) {
+// Rejects with `status` set when GitHub answers with an error code.
+function request(method, url, token, body) {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
     const req = (u.protocol === 'http:' ? http : https).request(u, {
-      method: 'POST',
-      headers: { Authorization: `bearer ${token}`, 'Content-Type': 'application/json', 'User-Agent': 'cc-helpers' },
+      method,
+      headers: {
+        Authorization: `bearer ${token}`,
+        'User-Agent': 'cc-helpers',
+        ...(body === undefined ? { Accept: 'application/vnd.github+json' } : { 'Content-Type': 'application/json' }),
+      },
       timeout: TIMEOUT_MS,
     }, res => {
       let data = '';
       res.setEncoding('utf8');
       res.on('data', d => { data += d; });
       res.on('end', () => {
-        if (res.statusCode !== 200) return reject(new Error(`GitHub answered ${res.statusCode}`));
+        if (res.statusCode !== 200) return reject(Object.assign(new Error(`GitHub answered ${res.statusCode}`), { status: res.statusCode }));
         try {
           resolve(JSON.parse(data));
         } catch (e) {
@@ -63,8 +70,16 @@ function post(url, token, body) {
     });
     req.on('timeout', () => req.destroy(new Error('GitHub did not answer in time')));
     req.on('error', reject);
-    req.end(JSON.stringify(body));
+    req.end(body === undefined ? undefined : JSON.stringify(body));
   });
+}
+
+const post = (url, token, body) => request('POST', url, token, body);
+
+// One GET of the REST API, e.g. `repos/o/r/commits`.
+async function rest(path, token = githubToken()) {
+  if (!token) throw new Error('No GitHub token: run gh auth login, or set GH_TOKEN.');
+  return request('GET', `${apiUrl().replace(/\/graphql$/, '')}/${path}`, token);
 }
 
 const str = s => JSON.stringify(String(s));
@@ -225,48 +240,47 @@ async function remoteRefs(repos, token = githubToken(), { health = false } = {})
   return result;
 }
 
-// The newest commits of a branch, with the GitHub Actions runs their pushes started, and the steps
-// of those runs.
-function buildsQuery({ owner, name, branch }) {
-  return `query {
-  repository(owner: ${str(owner)}, name: ${str(name)}) {
-    ref(qualifiedName: ${str(`refs/heads/${branch}`)}) { target { ... on Commit {
-      history(first: ${BUILD_COMMITS}) { nodes { oid
-        checkSuites(first: 50, filterBy: {appId: ${ACTIONS_APP_ID}}) { nodes {
-          status conclusion
-          workflowRun { runNumber event workflow { name } }
-          checkRuns(first: 5) { nodes { steps(first: 40) { nodes { name conclusion } } } }
-        } }
-      } }
-    } } }
-  }
-}`;
-}
-
-// What the pushes of a commit built: { running, build }. `build` is the number of a run that
-// published to Maven, by a successful step named like "Deploy to Maven", or without such a step,
-// a successful run of the CI workflow; null if none did.
-function commitBuild(suites) {
-  const pushes = suites.filter(s => s.workflowRun && s.workflowRun.event === 'push');
-  const published = pushes.filter(s => {
-    const steps = (s.checkRuns ? s.checkRuns.nodes : []).flatMap(r => (r.steps ? r.steps.nodes : []));
+// What the pushes of a commit built: { running, build }. `runs` are its GitHub Actions runs, each
+// with the `jobs` of its latest attempt. `build` is the number of a run that published to Maven, by
+// a successful step named like "Deploy to Maven", or without such a step, a successful run of the CI
+// workflow; null if none did.
+function commitBuild(runs) {
+  const pushes = runs.filter(r => r.event === 'push');
+  const published = pushes.filter(r => {
+    const steps = (r.jobs || []).flatMap(j => j.steps || []);
     const maven = steps.filter(st => /maven/i.test(st.name));
     // A CI that skips publishing, e.g. for "Bump mod version" commits, skips that step.
-    if (maven.length) return maven.some(st => st.conclusion === 'SUCCESS');
-    return s.conclusion === 'SUCCESS' && !!s.workflowRun.workflow && s.workflowRun.workflow.name === 'CI';
-  }).map(s => s.workflowRun.runNumber);
+    if (maven.length) return maven.some(st => st.conclusion === 'success');
+    return r.conclusion === 'success' && r.name === 'CI';
+  }).map(r => r.run_number);
   return {
-    running: pushes.some(s => s.status !== 'COMPLETED'),
+    running: pushes.some(r => r.status !== 'completed'),
     build: published.length ? Math.max(...published) : null,
   };
 }
 
-// The newest commits of a branch, newest first: [{ oid, running, build }], see commitBuild.
-async function branchBuilds(repo, token = githubToken()) {
-  const data = await graphql(buildsQuery(repo), {}, token);
-  const ref = data.repository && data.repository.ref;
-  if (!ref) throw new Error(`${repo.owner}/${repo.name} has no branch ${repo.branch}`);
-  return ref.target.history.nodes.map(n => ({ oid: n.oid, ...commitBuild(n.checkSuites.nodes) }));
+// The newest commits of a branch, newest first, up to the first that published a build:
+// [{ oid, running, build }], see commitBuild. Only runs of pushes to this branch count.
+async function branchBuilds({ owner, name, branch }, token = githubToken()) {
+  const repo = `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`;
+  const ref = encodeURIComponent(branch);
+  let commits;
+  try {
+    commits = await rest(`${repo}/commits?sha=${ref}&per_page=${BUILD_COMMITS}`, token);
+  } catch (e) {
+    if (e.status === 404) throw new Error(`${owner}/${name} has no branch ${branch}`);
+    throw e;
+  }
+  const { workflow_runs: runs } = await rest(`${repo}/actions/runs?branch=${ref}&event=push&per_page=${BUILD_RUNS}`, token);
+  const result = [];
+  for (const { sha } of commits) {
+    const own = await Promise.all(runs.filter(r => r.head_sha === sha)
+      .map(async r => ({ ...r, jobs: (await rest(`${repo}/actions/runs/${r.id}/jobs?per_page=100`, token)).jobs })));
+    const commit = { oid: sha, ...commitBuild(own) };
+    result.push(commit);
+    if (commit.build !== null) break;
+  }
+  return result;
 }
 
 // Runs one GraphQL query; throws with GitHub's message if it sends no data. A token without the
@@ -284,4 +298,4 @@ async function graphql(query, variables = {}, token = githubToken()) {
   return json.data;
 }
 
-module.exports = { githubRepo, githubToken, graphql, remoteRefs, repoQuery, suitesQuery, actionsState, buildsQuery, commitBuild, branchBuilds };
+module.exports = { githubRepo, githubToken, graphql, remoteRefs, repoQuery, suitesQuery, actionsState, commitBuild, branchBuilds };
