@@ -225,7 +225,19 @@ class Monitor extends EventEmitter {
       // Keep going with the last good config, if any.
       this.configError = e.message;
     }
-    this.found = this.config ? discoverMods(this.config) : { mods: [], byVersion: [], skipped: [] };
+    this.setFound(this.config ? discoverMods(this.config) : { mods: [], byVersion: [], skipped: [] });
+  }
+
+  // Picks up checkouts cloned or removed since the last scan.
+  rediscover() {
+    if (!this.config) return;
+    const found = discoverMods(this.config);
+    const key = f => JSON.stringify([f.byVersion.map(s => [...s].sort()), f.skipped]);
+    if (key(found) !== key(this.found)) this.setFound(found);
+  }
+
+  setFound(found) {
+    this.found = found;
     for (const mod of Object.keys(this.status)) {
       if (!this.found.mods.includes(mod)) delete this.status[mod];
     }
@@ -250,8 +262,9 @@ class Monitor extends EventEmitter {
       this.busy = kind;
       this.changed();
       try {
-        const done = kind === 'local' ? new Set() : await this.remote(kind === 'full');
         const all = batch.some(b => b.kind !== 'local' || !b.mods);
+        if (all) this.rediscover();
+        const done = kind === 'local' ? new Set() : await this.remote(kind === 'full');
         const wanted = all ? this.found.mods : [...new Set(batch.flatMap(b => b.mods))];
         await this.compute(wanted.filter(m => !done.has(m) && this.found.mods.includes(m)), false);
         if (all) this.info.lastLocal = new Date().toISOString();
