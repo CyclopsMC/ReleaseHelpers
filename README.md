@@ -117,6 +117,7 @@ The table has a row per mod and a column per MC version:
 How it stays up to date:
 
 - It watches the `.git` folder of every checkout, so commits, branch switches, fetches and upmerges show within a second. Edits in the working tree (the `!` for uncommitted changes) show within a minute, or as soon as you look at the page.
+- New checkouts in the version folders (e.g. a new mod) show within a minute, on **Refresh**, or as soon as you look at the page. Removed ones disappear the same way.
 - With a GitHub token (`GH_TOKEN`, `GITHUB_TOKEN`, or the one of the [GitHub CLI](https://cli.github.com/), `gh auth login`), it asks GitHub every 2 minutes for the branches, recent tags and CI states of all mods, in one request, and only fetches the checkouts where something changed. Once an hour it fetches everything.
 - Without a token, it fetches everything every 10 minutes, and shows no CI states.
 - It doesn't fetch the checkouts of a mod while a release chain for that mod runs.

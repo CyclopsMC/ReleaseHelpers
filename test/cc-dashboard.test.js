@@ -205,6 +205,26 @@ test('fetches when asked to refresh', async () => {
   assert.deepStrictEqual(texts(await state(), 'ModA'), ['2', '↑2']);
 });
 
+test('picks up checkouts cloned or removed while it runs', async () => {
+  const c = sb.newMod('ModC');
+  sb.git(c, 'checkout', '-q', '-b', 'master-1.21-lts');
+  sb.commit(c, 'Initial', { 'gradle.properties': props('1.21.1', '1.0.0') });
+  sb.git(c, 'tag', '1.21.1-1.0.0');
+  sb.git(c, 'push', '-q', '--tags', 'origin', 'master-1.21-lts');
+  sb.checkout('mc21-lts', 'ModC', 'master-1.21-lts');
+  sb.git(sb.dir, 'clone', '-q', '-b', 'master-1.21-lts', sb.path('origin', 'ModC.git'), sb.path('mc21-lts', 'ModC-copy'));
+  await post('/api/refresh', { kind: 'local', wait: true });
+  let s = await state();
+  assert.deepStrictEqual(texts(s, 'ModC'), ['-', '.']);
+  assert.deepStrictEqual(s.skipped, [{ version: '1.21-lts', name: 'ModC-copy', origin: 'ModC' }]);
+
+  for (const dir of ['ModC', 'ModC-copy']) fs.rmSync(sb.path('mc21-lts', dir), { recursive: true, force: true });
+  await post('/api/refresh', { kind: 'local', wait: true });
+  s = await state();
+  assert.deepStrictEqual(s.mods.map(m => m.name), ['ModA', 'ModB', 'Addon']);
+  assert.deepStrictEqual(s.skipped, []);
+});
+
 test('shows commit details and diffs', async () => {
   const hash = sb.git(sb.path('mc20-lts', 'ModA'), 'log', '-1', '--format=%H', '--grep=Fix crash').trim();
   const details = (await request('GET', `/api/commit?mod=ModA&hash=${hash.slice(0, 9)}`)).json();
