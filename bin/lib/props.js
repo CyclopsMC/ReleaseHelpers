@@ -63,10 +63,27 @@ function withVersion(current, version) {
   return m ? current.slice(0, m.index) + version : version;
 }
 
+// Compares the versions at the end of two dependency values, like "26.1.2-neoforge:1.1.0-182",
+// by their numbers and then the build number: < 0, 0 or > 0, or null if either has no such version.
+function compareDepVersions(a, b) {
+  const parse = v => {
+    const m = /(\d+(?:\.\d+)*)-(\d+)$/.exec(v);
+    return m ? { parts: m[1].split('.').map(Number), build: Number(m[2]) } : null;
+  };
+  const x = parse(a);
+  const y = parse(b);
+  if (!x || !y) return null;
+  for (let i = 0; i < Math.max(x.parts.length, y.parts.length); i++) {
+    const d = (x.parts[i] || 0) - (y.parts[i] || 0);
+    if (d) return d;
+  }
+  return x.build - y.build;
+}
+
 // The text of a properties file with `key` set to `value`; unchanged if it has no `key`.
 function setProp(text, key, value) {
   const re = new RegExp(`^(\\s*${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*[=:]\\s*)[^\\r\\n]*`, 'm');
   return text.replace(re, (line, lead) => lead + value);
 }
 
-module.exports = { parseProps, propsFileName, readWorkingProps, readPropsAt, cyclopsVersion, depKey, changedProps, withVersion, setProp };
+module.exports = { parseProps, propsFileName, readWorkingProps, readPropsAt, cyclopsVersion, depKey, changedProps, withVersion, compareDepVersions, setProp };

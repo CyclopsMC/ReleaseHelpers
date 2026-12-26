@@ -232,13 +232,14 @@ It first shows the chain and asks to start, then does this for each version, in 
 
 1. **Sync**: checks the branch, fetches, and fast-forwards. Unpushed local commits are only released after you confirm.
 2. **Upmerge** from the version below (`cc-upmerge`), or from the one below a version that the mod skips. On conflicts, it starts `claude upmerge`; exit Claude when it's done.
-3. **Build** with the version's `gradleOpts`, logging to `.git/cc-release-chain/build.log`.
+3. **Dependency builds**: if this version will be released, it checks each mod this one depends on (a `<mod>_version` property, with a checkout of that mod for this version) for a newer CI build on this version, also on the lowest version. It offers to set each newer one, in the upmerge commit if there is one, else in a commit of its own. Dependencies the upmerge already asked about are left out.
+4. **Build** with the version's `gradleOpts`, logging to `.git/cc-release-chain/build.log`.
    If it fails, it shows the end of the log and lets you retry, ask Claude to fix it, skip the build, or abort.
-4. **Review**: after a clean upmerge, Claude reviews it headless, with its output in magenta. If Claude changed files, you see the diff and choose to commit them (then it builds again) or revert them.
-5. **Changelog**: drafts it with `cc-changelog-draft` and opens it in your editor. When you close the editor, it is finalized like `cc-changelog-finalize` does; if that fails you can edit again, skip this version's release, or abort.
-6. **Bump**: you choose patch, minor or major for this version. The suggestion is minor when the changelog has Additions, else patch; what the version below got is shown, but never used as the default.
-7. **Dependencies**: warns if a mod this one depends on (a `<mod>_version` property, with the mod's name in lower case without dashes) has unreleased changes or a running release chain on the same MC version.
-8. **Release** with `cc-release`.
+5. **Review**: after a clean upmerge, Claude reviews it headless, with its output in magenta. If Claude changed files, you see the diff and choose to commit them (then it builds again) or revert them.
+6. **Changelog**: drafts it with `cc-changelog-draft` and opens it in your editor. When you close the editor, it is finalized like `cc-changelog-finalize` does; if that fails you can edit again, skip this version's release, or abort.
+7. **Bump**: you choose patch, minor or major for this version. The suggestion is minor when the changelog has Additions, else patch; what the version below got is shown, but never used as the default.
+8. **Dependencies**: warns if a mod this one depends on (a `<mod>_version` property, with the mod's name in lower case without dashes) has unreleased changes or a running release chain on the same MC version.
+9. **Release** with `cc-release`.
 
 Options:
 - `--confirm`: ask before pushing each release, showing the tag, the commits to push, the build and review results, and the changelog. Useful while you get used to the chain; leave it out once you trust it.

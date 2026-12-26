@@ -10,7 +10,7 @@ const { loadConfig } = require('./lib/config');
 const { git, gitOrNull } = require('./lib/git');
 const { discoverMods, checkVersionDirs, cellStatus, cellUserFacing, isUpmergeOnly, originUrl } = require('./lib/status');
 const { listCommits, partition, withBranch } = require('./lib/commits');
-const { readWorkingProps, readPropsAt, cyclopsVersion, propsFileName, depKey, changedProps, withVersion, setProp } = require('./lib/props');
+const { readWorkingProps, readPropsAt, cyclopsVersion, propsFileName, depKey, changedProps, withVersion, compareDepVersions, setProp } = require('./lib/props');
 const { githubRepo, githubToken, branchBuilds } = require('./lib/github');
 const { draftChangelog, finalizeChangelog, suggestBump } = require('./lib/changelog');
 const { runBuild, buildEnv, buildEnabled, buildCommand } = require('./lib/build');
@@ -24,7 +24,7 @@ const HELP = `Usage: cc-release-chain [options] <mod> [version]
 
 Releases a mod on an MC version and all higher maintained ones, one version at a time:
 sync with origin, upmerge from the version below, carry over the dependency updates that
-gradle.properties left out, build, let Claude review a clean upmerge, edit the drafted changelog,
+gradle.properties left out, offer newer builds of the mods it depends on, build, let Claude review a clean upmerge, edit the drafted changelog,
 choose the version bump, and run cc-release.
 
 Without a version, the chain starts at the lowest version with unreleased changes.
@@ -247,6 +247,7 @@ async function upmerge(ctx) {
   const base = await gitOrNull(repo, ['merge-base', 'HEAD', `refs/remotes/origin/${ctx.src}`]);
   state.upmergeFrom = base ? { base: base.trim(), head: (await git(repo, ['rev-parse', `refs/remotes/origin/${ctx.src}`])).trim() } : null;
   delete state.carried;
+  delete state.bumped;
   saveState(ctx);
   const code = run('cc-upmerge', [ctx.src], { cwd: repo });
   if (code !== 0) {
@@ -364,17 +365,7 @@ async function carryProps(ctx) {
     if (answer === 'abort') throw new Abort(`Stopped to update ${name} by hand`);
     if (answer === 'edit') openEditor(ctx, file, name);
   }
-  if ((await gitOrNull(repo, ['diff', '--quiet', '--', file])) === null) {
-    await git(repo, ['add', '--', file]);
-    const merge = (await gitOrNull(repo, ['rev-parse', '-q', '--verify', 'HEAD^2'])) !== null;
-    const pushed = (await gitOrNull(repo, ['merge-base', '--is-ancestor', 'HEAD', `refs/remotes/origin/${version.branch}`])) !== null;
-    if (merge && !pushed) {
-      await git(repo, ['commit', '--quiet', '--amend', '--no-edit']);
-      console.log(`Added the changes to ${name} to the upmerge commit.`);
-    } else {
-      await git(repo, ['commit', '--quiet', '-m', `Update ${name} after upmerging ${src}`]);
-    }
-  }
+  await commitProps(ctx, `Update ${name} after upmerging ${src}`);
   if (carry.set.length) result.carried = carry.set.map(x => `${x.key} ${x.to}`).join(', ');
   state.carried = carry;
   saveState(ctx);
@@ -448,14 +439,15 @@ async function buildUntilOk(ctx) {
 
 // For the review: what carryProps did with the gradle.properties changes of origin/src.
 function propsContext(ctx) {
-  const carry = ctx.state.carried;
-  if (!carry) return '';
+  const carry = ctx.state.carried || { set: [], skipped: [], left: [] };
+  const bumped = ctx.state.bumped || [];
   const list = changes => changes.map(x => `${x.key} (${x.from === null ? 'new' : x.from} -> ${x.to})`).join(', ');
   let text = `gradle.properties keeps the values of ${ctx.version.branch} on upmerges. `;
   if (carry.set.length) text += `The chain set ${carry.set.map(x => `${x.key} to ${x.to}`).join(', ')}, the builds for this version of the dependencies that origin/${ctx.src} updated. `;
   const other = [...carry.skipped, ...carry.left];
   if (other.length) text += `origin/${ctx.src} also changed ${list(other)}, which were not carried over; say in your verdict if this version needs its own update of them. `;
-  return carry.set.length || other.length ? text : '';
+  if (bumped.length) text += `The chain also bumped ${list(bumped)} to the newest builds for this version. `;
+  return carry.set.length || other.length || bumped.length ? text : '';
 }
 
 async function review(ctx) {
@@ -595,6 +587,101 @@ async function placeChangelog(ctx, bump, text) {
   console.log(`Bumped to ${props.mod_version} and wrote ${path.relative(repo, file)}.`);
 }
 
+// Commits the changes to gradle.properties: into the upmerge commit if it isn't pushed yet, so the
+// review sees them there, else as a commit of their own.
+async function commitProps(ctx, message) {
+  const { repo, version } = ctx;
+  const file = path.join(repo, propsFileName(repo));
+  if ((await gitOrNull(repo, ['diff', '--quiet', '--', file])) !== null) return;
+  await git(repo, ['add', '--', file]);
+  const merge = (await gitOrNull(repo, ['rev-parse', '-q', '--verify', 'HEAD^2'])) !== null;
+  const pushed = (await gitOrNull(repo, ['merge-base', '--is-ancestor', 'HEAD', `refs/remotes/origin/${version.branch}`])) !== null;
+  if (merge && !pushed) {
+    await git(repo, ['commit', '--quiet', '--amend', '--no-edit']);
+    console.log(`Added the changes to ${path.basename(file)} to the upmerge commit.`);
+  } else {
+    await git(repo, ['commit', '--quiet', '-m', message]);
+  }
+}
+
+// Whether this version has user-facing changes since its last release, so it will be released.
+async function willRelease(ctx) {
+  const { repo, version } = ctx;
+  const props = readWorkingProps(repo);
+  // A bump from an earlier run is under way.
+  if ((await readPropsAt(repo, 'HEAD')).mod_version !== props.mod_version) return false;
+  const since = `${props.minecraft_version}-${props.mod_version}`;
+  if (!(await tagExists(repo, since))) return false;
+  const pending = partition(await listCommits(repo, [`refs/tags/${since}..HEAD`]), withBranch(ctx.config.commitFilter, version.branch));
+  return pending.userFacing.length > 0;
+}
+
+// This version's newest build of `dep` if it is newer than `current` and wanted, else null.
+async function chooseNewerBuild(ctx, dep, key, current) {
+  const { version, ui } = ctx;
+  for (;;) {
+    const found = await depBuild(ctx, dep);
+    const value = found.version ? withVersion(current, found.version) : null;
+    if (!value) {
+      for (const w of found.warnings) console.log(c.yellow(`  ${w}`));
+      return null;
+    }
+    if (!(compareDepVersions(value, current) > 0)) return null;
+    console.log(`The newest build of ${dep} for ${version.branch} is ${found.version} (${found.oid.slice(0, 7)}), newer than ${key} ${current}.`);
+    for (const w of found.warnings) console.log(c.yellow(`  ${w}`));
+    const answer = await ui.choose(`Set ${key} to ${value}?`, [
+      { key: 'y', label: '[y]es', value: 'yes' },
+      { key: 'e', label: '[e]nter a value', value: 'enter' },
+      { key: 'r', label: '[r]echeck', value: 'recheck' },
+      { key: 's', label: '[s]kip', value: 'skip' },
+      { key: 'a', label: '[a]bort', value: 'abort' },
+    ], found.warnings.length ? 'recheck' : 'yes');
+    if (answer === 'yes') return value;
+    if (answer === 'enter') {
+      const typed = await ui.input(key, value);
+      return typed === current ? null : typed;
+    }
+    if (answer === 'skip') return null;
+    if (answer === 'abort') throw new Abort(`Stopped to update ${dep} first`);
+  }
+}
+
+// Offers this version's newest builds of the mods it depends on that gradle.properties is behind
+// on, also on the lowest version. Only when this version will be released, so a bump isn't pushed
+// on its own; the dependencies that carryProps just asked about are left out.
+async function bumpDeps(ctx) {
+  const { repo, version, state, mod, depFound, result } = ctx;
+  if (state.bumped || !(await willRelease(ctx))) return;
+  const file = path.join(repo, propsFileName(repo));
+  const asked = new Set(state.carried ? [...state.carried.set, ...state.carried.skipped].map(x => x.key) : []);
+  const here = readWorkingProps(repo);
+  const deps = [...depFound.byVersion[version.index]]
+    .filter(m => m !== mod && depKey(m) in here && !asked.has(depKey(m)))
+    .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  const bumped = [];
+  if (deps.length) {
+    step(ctx, 'checking dependency builds');
+    if (!githubToken()) {
+      console.log(c.yellow(`There is no GitHub token to look for newer builds of ${deps.join(', ')}: run gh auth login, or set GH_TOKEN.`));
+    } else {
+      for (const dep of deps) {
+        const key = depKey(dep);
+        const current = readWorkingProps(repo)[key];
+        const value = await chooseNewerBuild(ctx, dep, key, current);
+        if (value === null) continue;
+        fs.writeFileSync(file, setProp(fs.readFileSync(file, 'utf8'), key, value));
+        bumped.push({ key, from: current, to: value });
+      }
+    }
+  }
+  if (bumped.length) {
+    await commitProps(ctx, `Bump ${bumped.map(x => `${x.key} to ${x.to}`).join(', ')}`);
+    result.bumped = bumped.map(x => `${x.key} ${x.to}`).join(', ');
+  }
+  state.bumped = bumped;
+  saveState(ctx);
+}
+
 // Warns when a dependency in the same version dir has unreleased changes or a running chain.
 async function checkDependencies(ctx) {
   const { repo, version, ui, depFound, mod, config } = ctx;
@@ -714,6 +801,7 @@ async function releaseVersion(ctx) {
   if (await pushUnpushedTag(ctx)) return;
   const merged = await upmerge(ctx);
   if ((merged === 'clean' || merged === 'conflict') && ctx.state.upmergeFrom && !ctx.state.carried) await carryProps(ctx);
+  if (!ctx.upmergeOnly) await bumpDeps(ctx);
   await buildAndReview(ctx, merged);
   if (ctx.upmergeOnly) {
     await pushUpmerge(ctx, 'this mod is only upmerged, it has no releases');
@@ -923,6 +1011,7 @@ async function main() {
       for (const r of results) {
         const parts = [r.release ? (r.bump ? `released ${r.release} (${r.bump})` : r.release) : 'not finished'];
         if (r.carried) parts.push(`set ${r.carried}`);
+        if (r.bumped) parts.push(`bumped ${r.bumped}`);
         if (r.build) parts.push(`build ${r.build}`);
         if (r.review) parts.push(`review: ${r.review}`);
         console.log(`  ${r.name.padEnd(w)}  ${parts.join(', ')}`);

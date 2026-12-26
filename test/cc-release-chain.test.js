@@ -8,7 +8,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { createSandbox } = require('./helpers');
 const { commitBuild, branchBuilds } = require('../bin/lib/github');
-const { withVersion, setProp, depKey, changedProps } = require('../bin/lib/props');
+const { withVersion, compareDepVersions, setProp, depKey, changedProps } = require('../bin/lib/props');
 
 const HEADER = "As always, don't forget to backup your world before updating!\n\n";
 const props = (mc, mod) => `mod_version=${mod}\nminecraft_version=${mc}\n`;
@@ -548,6 +548,87 @@ test("warns when the dependency's build doesn't have the upmerge yet, and takes 
   } finally {
     github.stop();
   }
+});
+
+// ModA (released, with a fix to release on 1.20) depends on Mod-Compat, which has newer builds on
+// both versions than ModA's gradle.properties has (unless `compat` is 1.0.0), without any update
+// on the version below.
+function setupNewerDep({ compat = '1.1.0' } = {}) {
+  setup();
+  fs.appendFileSync(sb.env.GIT_CONFIG_GLOBAL, `[url "${sb.path('origin')}/"]\n\tinsteadOf = https://github.com/Test/\n`);
+  const c = sb.newMod('Mod-Compat');
+  sb.git(c, 'checkout', '-q', '-b', 'master-1.20-lts');
+  sb.commit(c, 'Initial', { 'gradle.properties': props('1.20.1', compat) });
+  sb.git(c, 'checkout', '-q', '-b', 'master-1.21-lts');
+  sb.commit(c, 'Port to 1.21', { 'gradle.properties': props('1.21.1', compat) });
+  sb.git(c, 'push', '-q', 'origin', 'master-1.20-lts', 'master-1.21-lts');
+  for (const [dir, branch] of [['mc20-lts', 'master-1.20-lts'], ['mc21-lts', 'master-1.21-lts']]) {
+    sb.git(sb.dir, 'clone', '-q', '-b', branch, 'https://github.com/Test/Mod-Compat.git', sb.path(dir, 'Mod-Compat'));
+  }
+  const a = sb.path('work', 'ModA');
+  sb.git(a, 'checkout', '-q', 'master-1.20-lts');
+  sb.commit(a, 'Use Mod-Compat', { 'gradle.properties': props('1.20.1', '1.0.0') + 'modcompat_version=1.20.1-1.0.0-10\n' });
+  sb.git(a, 'checkout', '-q', 'master-1.21-lts');
+  sb.git(a, 'merge', '-q', '--no-edit', 'master-1.20-lts');
+  sb.commit(a, 'Use Mod-Compat on 1.21', { 'gradle.properties': props('1.21.1', '2.0.0') + 'modcompat_version=1.21.1-neoforge:1.0.0-11\n' });
+  sb.git(a, 'push', '-q', 'origin', 'master-1.20-lts', 'master-1.21-lts');
+  return {
+    'master-1.20-lts': [{ oid: sb.git(c, 'rev-parse', 'origin/master-1.20-lts').trim(), runs: [ciRun(15)] }],
+    'master-1.21-lts': [{ oid: sb.git(c, 'rev-parse', 'origin/master-1.21-lts').trim(), runs: [ciRun(16)] }],
+  };
+}
+
+test('offers newer builds of dependencies on every released version, also the lowest', async () => {
+  const github = await startGithub(setupNewerDep());
+  try {
+    // Start; 1.20: set Mod-Compat (default), bump; 1.21: skip Mod-Compat, bump.
+    const r = chain(['ModA'], 'y\n\n\ns\n\n', github.env);
+    assert.strictEqual(r.code, 0, r.out + r.err);
+    assert.match(r.out, /The newest build of Mod-Compat for master-1\.20-lts is 1\.1\.0-15 \(.*\), newer than modcompat_version 1\.20\.1-1\.0\.0-10\./);
+    assert.match(originProps('master-1.20-lts'), /^modcompat_version=1\.20\.1-1\.1\.0-15$/m);
+    // A commit of its own on the lowest version, built with it.
+    const mc20 = sb.path('mc20-lts', 'ModA');
+    assert.match(sb.git(mc20, 'log', '--format=%s', '-3'), /^Bump mod version\nBump modcompat_version to 1\.20\.1-1\.1\.0-15\nUse Mod-Compat\n/);
+    assert.match(r.out, /1\.20-lts {2}released 1\.20\.1-1\.0\.1 \(patch\), bumped modcompat_version 1\.20\.1-1\.1\.0-15, build ok/);
+    // On 1.21, the upmerge carried the update of 1.20 over and asked about it, so it isn't asked again.
+    assert.match(r.out, /origin\/master-1\.20-lts updated Mod-Compat: modcompat_version/);
+    assert.ok(!/newer than modcompat_version 1\.21/.test(r.out), r.out);
+    assert.match(originProps('master-1.21-lts'), /^modcompat_version=1\.21\.1-neoforge:1\.0\.0-11$/m);
+    assert.deepStrictEqual(originTags(), ['1.20.1-1.0.0', '1.20.1-1.0.1', '1.21.1-2.0.0', '1.21.1-2.0.1']);
+  } finally {
+    github.stop();
+  }
+});
+
+test("doesn't offer a dependency build that isn't newer, and puts a bump in the upmerge commit", async () => {
+  const builds = setupNewerDep({ compat: '1.0.0' });
+  // 1.20's newest build is the one ModA has.
+  builds['master-1.20-lts'][0].runs = [ciRun(10)];
+  const github = await startGithub(builds);
+  try {
+    // Start, bump 1.20, set Mod-Compat on 1.21 (default), bump 1.21.
+    const r = chain(['ModA'], 'y\n\n\n\n', github.env);
+    assert.strictEqual(r.code, 0, r.out + r.err);
+    assert.ok(!r.out.includes('newer than modcompat_version 1.20'), r.out);
+    assert.match(r.out, /The newest build of Mod-Compat for master-1\.21-lts is 1\.0\.0-16 \(.*\), newer than modcompat_version 1\.21\.1-neoforge:1\.0\.0-11\./);
+    assert.match(originProps('master-1.20-lts'), /^modcompat_version=1\.20\.1-1\.0\.0-10$/m);
+    assert.match(originProps('master-1.21-lts'), /^modcompat_version=1\.21\.1-neoforge:1\.0\.0-16$/m);
+    const mc21 = sb.path('mc21-lts', 'ModA');
+    assert.match(sb.git(mc21, 'log', '--format=%s', '-2'), /^Bump mod version\nMerge /);
+    assert.match(sb.git(mc21, 'show', '--format=', '--first-parent', 'HEAD~1', '--', 'gradle.properties'), /^\+modcompat_version=1\.21\.1-neoforge:1\.0\.0-16$/m);
+    assert.match(log(), /The chain also bumped modcompat_version \(1\.21\.1-neoforge:1\.0\.0-11 -> 1\.21\.1-neoforge:1\.0\.0-16\) to the newest builds for this version\./);
+    assert.deepStrictEqual(originTags(), ['1.20.1-1.0.0', '1.20.1-1.0.1', '1.21.1-2.0.0', '1.21.1-2.0.1']);
+  } finally {
+    github.stop();
+  }
+});
+
+test('compares the versions of dependency builds', () => {
+  assert.ok(compareDepVersions('26.1.2-neoforge:1.1.0-190', '26.1.2-neoforge:1.1.0-182') > 0);
+  assert.ok(compareDepVersions('1.31.0-1401', '1.30.6-1397') > 0);
+  assert.ok(compareDepVersions('1.30.0-1379', '1.31.10-1374') < 0);
+  assert.ok(compareDepVersions('1.2-5', '1.2.0-5') === 0);
+  assert.strictEqual(compareDepVersions('15.2', '15.1'), null);
 });
 
 test('tells which CI run published a build', () => {
