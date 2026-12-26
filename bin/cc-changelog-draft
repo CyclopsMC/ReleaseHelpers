@@ -9,15 +9,17 @@ const { readWorkingProps, cyclopsVersion } = require('./lib/props');
 const { draftChangelog } = require('./lib/changelog');
 const { loadConfig } = require('./lib/config');
 const { loadMarks } = require('./lib/marks');
+const { branchBelow } = require('./lib/upmerge');
 
 const HELP = `Usage: cc-changelog-draft [options]
 
 Prints a draft changelog for the next release of the current mod checkout.
 
-Commits upmerged from the branch in ../.upmerge-src-branch reuse the entries of the source
-release that contains them. Other commits are drafted from their messages. Entries that are
-already in an earlier changelog of this MC version are left out. Lines starting with # explain
-where entries come from and what was left out; cc-changelog-finalize removes them.
+Commits upmerged from the branch in ../.upmerge-src-branch (or from the version below it, for a
+mod that skips that version) reuse the entries of the source release that contains them. Other
+commits are drafted from their messages. Entries that are already in an earlier changelog of this
+MC version are left out. Lines starting with # explain where entries come from and what was left
+out; cc-changelog-finalize removes them.
 
 Options:
   --since <tag>       Last release to start from (default: <minecraft_version>-<mod_version>)
@@ -47,11 +49,20 @@ function parseArgs(argv) {
   return opts;
 }
 
-function defaultSource(cwd) {
+// The branch in ../.upmerge-src-branch, or the one cc-upmerge takes when the mod skips that version.
+async function defaultSource(cwd) {
+  let branch;
   try {
-    return fs.readFileSync(path.join(cwd, '..', '.upmerge-src-branch'), 'utf8').trim() || null;
+    branch = fs.readFileSync(path.join(cwd, '..', '.upmerge-src-branch'), 'utf8').trim() || null;
   } catch (e) {
     return null;
+  }
+  const has = async b => (await gitOrNull(cwd, ['rev-parse', '-q', '--verify', `refs/remotes/origin/${b}^{commit}`])) !== null;
+  if (!branch || await has(branch)) return branch;
+  try {
+    return (await branchBelow(loadConfig(), branch, has)) || branch;
+  } catch (e) {
+    return branch;
   }
 }
 
@@ -79,7 +90,7 @@ async function main() {
   if (!(await gitOrNull(cwd, ['rev-parse', '-q', '--verify', `refs/tags/${since}`]))) {
     fail(`Error: tag ${since} doesn't exist. Pass the last release with --since <tag>.`);
   }
-  const source = opts.source === undefined ? defaultSource(cwd) : (opts.source === 'none' ? null : opts.source);
+  const source = opts.source === undefined ? await defaultSource(cwd) : (opts.source === 'none' ? null : opts.source);
   const branch = (await gitOrNull(cwd, ['symbolic-ref', '-q', '--short', 'HEAD'])) || 'this branch';
   const cyclops = cyclopsVersion(props);
   const header = ["As always, don't forget to backup your world before updating!"];

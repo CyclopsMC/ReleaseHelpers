@@ -18,6 +18,7 @@ const { tryLock, modLockDir, modLockOwner, acquireBuildSlot } = require('./lib/l
 const { ChainProgress } = require('./lib/progress');
 const { Prompter, colors: c } = require('./lib/ui');
 const { createRehearsal, rehearsalResults } = require('./lib/rehearsal');
+const { originHasBranch } = require('./lib/upmerge');
 
 const HELP = `Usage: cc-release-chain [options] <mod> [version]
 
@@ -247,7 +248,7 @@ async function upmerge(ctx) {
   state.upmergeFrom = base ? { base: base.trim(), head: (await git(repo, ['rev-parse', `refs/remotes/origin/${ctx.src}`])).trim() } : null;
   delete state.carried;
   saveState(ctx);
-  const code = run('cc-upmerge', [], { cwd: repo });
+  const code = run('cc-upmerge', [ctx.src], { cwd: repo });
   if (code !== 0) {
     if (!(await hasConflicts(repo))) throw new Abort('cc-upmerge failed');
     await resolveConflicts(ctx);
@@ -830,11 +831,31 @@ async function main() {
     }
   }
   const chain = present.filter(v => v.index >= start.index);
-  chain.forEach((v, i) => {
-    if (i > 0 && v.index !== chain[i - 1].index + 1) {
-      fail(`${mod} has no checkout for ${config.versions[chain[i - 1].index + 1].name}, between ${chain[i - 1].name} and ${v.name}.`);
+  // A mod may skip an MC version, e.g. one without a 26-lts release, but only if origin has no
+  // branch for it: upmerging past a missing checkout would leave that branch behind.
+  const lowerOf = new Map();
+  const skipped = new Map();
+  for (const v of chain) {
+    const lower = present.filter(x => x.index < v.index).pop();
+    if (!lower) continue;
+    lowerOf.set(v.index, lower);
+    const between = config.versions.slice(lower.index + 1, v.index);
+    for (const s of between) {
+      let has;
+      try {
+        has = await originHasBranch(path.join(v.realDir || v.dir, mod), s.branch);
+      } catch (e) {
+        if (rehearsal) fs.rmSync(rehearsal.root, { recursive: true, force: true });
+        fail(`${mod} has no checkout for ${s.name}, and origin can't be asked whether it has ${s.branch}: ${e.message}`);
+      }
+      if (has) {
+        if (rehearsal) fs.rmSync(rehearsal.root, { recursive: true, force: true });
+        fail(`${mod} has no checkout for ${s.name}, between ${lower.name} and ${v.name}, but origin has ${s.branch}.\n`
+          + `Clone it into ${path.join(s.realDir || s.dir, mod)} first.`);
+      }
     }
-  });
+    if (between.length) skipped.set(v.index, between);
+  }
 
   // Mods without any release, like the compat mods, are only upmerged.
   const upmergeOnly = isUpmergeOnly(present.map(v => cells[v.index]));
@@ -842,7 +863,10 @@ async function main() {
   const width = Math.max(...chain.map(v => v.name.length));
   for (const v of chain) {
     const resume = states[v.index] ? c.cyan(' (continuing an earlier run)') : '';
-    console.log(`  ${v.name.padEnd(width)}  ${describeCell(cells[v.index], upmergeOnly)}${resume}`);
+    const skips = skipped.has(v.index)
+      ? `, upmerged from ${lowerOf.get(v.index).name} as ${mod} skips ${skipped.get(v.index).map(s => s.name).join(', ')}`
+      : '';
+    console.log(`  ${v.name.padEnd(width)}  ${describeCell(cells[v.index], upmergeOnly)}${skips}${resume}`);
   }
   const blocked = chain.filter(v => cells[v.index].error
     || (!states[v.index] && cells[v.index].local.some(issue => !/unpushed/.test(issue))));
@@ -863,10 +887,9 @@ async function main() {
     }
     for (const version of chain) {
       const repo = path.join(version.dir, mod);
-      const below = version.index > 0 ? config.versions[version.index - 1] : null;
-      const lower = below && found.byVersion[below.index].has(mod) ? below : null;
-      let src = null;
-      if (lower) {
+      const lower = lowerOf.get(version.index) || null;
+      let src = lower && lower.branch;
+      if (lower && !skipped.has(version.index)) {
         try {
           src = fs.readFileSync(path.join(version.dir, '.upmerge-src-branch'), 'utf8').trim();
         } catch (e) {
