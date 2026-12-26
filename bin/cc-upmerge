@@ -1,14 +1,70 @@
-#!/bin/bash
-# Upmerge from the previous MC version
+#!/usr/bin/env node
+'use strict';
+// Upmerges into the mod checkout in the current dir from the MC version below.
 
-set -e
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const { loadConfig } = require('./lib/config');
+const { originHasBranch, branchBelow } = require('./lib/upmerge');
 
-if [ ! -f ../.upmerge-src-branch ]; then
-    echo "Error!"
-    echo "Can't find ../.upmerge-src-branch!"
-    exit 1
-fi
+const HELP = `Usage: cc-upmerge [branch]
 
-prevbranch=$(cat ../.upmerge-src-branch)
-git fetch origin $prevbranch
-git merge --no-edit origin/$prevbranch
+Fetches the branch from origin and merges it into the current branch.
+
+Without a branch, it takes the one in ../.upmerge-src-branch. If origin has no such branch, as the
+mod skips that MC version, it takes the next lower version in the config that origin has.
+`;
+
+function fail(message) {
+  process.stderr.write(`${message.trimEnd()}\n`);
+  process.exit(1);
+}
+
+function run(args) {
+  const r = spawnSync('git', args, { stdio: 'inherit' });
+  return r.status === null ? 1 : r.status;
+}
+
+async function defaultBranch(cwd) {
+  let branch;
+  try {
+    branch = fs.readFileSync(path.join(cwd, '..', '.upmerge-src-branch'), 'utf8').trim();
+  } catch (e) {
+    fail("Error!\nCan't find ../.upmerge-src-branch!");
+  }
+  let has;
+  try {
+    has = await originHasBranch(cwd, branch);
+  } catch (e) {
+    // The fetch reports why origin can't be reached.
+    return branch;
+  }
+  if (has) return branch;
+  let config;
+  try {
+    config = loadConfig();
+  } catch (e) {
+    fail(`origin has no ${branch}, and without the config it can't tell which branch is below it: ${e.message}\n`
+      + 'To upmerge from another branch: cc-upmerge <branch>');
+  }
+  const below = await branchBelow(config, branch, b => originHasBranch(cwd, b));
+  if (!below) fail(`origin has no ${branch}, nor any lower branch in the config. To upmerge from another branch: cc-upmerge <branch>`);
+  console.log(`origin has no ${branch}, so this mod skips it: upmerging from ${below}.`);
+  return below;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.includes('-h') || args.includes('--help')) {
+    process.stdout.write(HELP);
+    return;
+  }
+  if (args.length > 1 || (args[0] && args[0].startsWith('-'))) fail(HELP);
+  const cwd = process.cwd();
+  const branch = args[0] || await defaultBranch(cwd);
+  const code = run(['fetch', 'origin', branch]) || run(['merge', '--no-edit', `origin/${branch}`]);
+  process.exitCode = code;
+}
+
+main().catch(e => fail(e.stack || e.message));

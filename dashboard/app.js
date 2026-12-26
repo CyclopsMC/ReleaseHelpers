@@ -517,7 +517,7 @@ function renderPanel() {
     if (ci.length) content.push(h('div.meta.ci-row', null, ci));
     if (cell.local.length) content.push(h('div.alert', null, 'This checkout needs attention:', h('ul', null, cell.local.map(l => h('li', null, l)))));
     if (cell.unreleased) content.push(section(mod, version, 'Unreleased', `since ${cell.lastRelease}`, cell.unreleased.userFacing));
-    const lower = state.versions.slice(0, vi).map(v => v.name).join(', ');
+    const lower = state.versions.slice(0, vi).filter((v, i) => !mod.cells[i].missing).map(v => v.name).join(', ');
     if (vi > 0) content.push(section(mod, version, 'To upmerge', lower ? `from ${lower}` : '', cell.pending.userFacing));
     const dropped = (cell.unreleased ? cell.unreleased.dropped : []).concat(cell.pending.dropped);
     content.push(section(mod, version, 'Left out by the filter', 'no release needed', dropped,

@@ -34,7 +34,8 @@ afterEach(() => sb && sb.cleanup());
 
 // ModA on 1.20 and 1.21 (both released), with an unreleased fix on 1.20.
 // `conflict`: 1.21 changed the same line. `withNew`: a 26 version without releases yet.
-function setup({ conflict = false, withNew = false, releases = true } = {}) {
+// `skip21`: ModA goes from 1.20 straight to a released 26, with no 1.21 branch or checkout.
+function setup({ conflict = false, withNew = false, releases = true, skip21 = false } = {}) {
   sb = createSandbox('cc-release-chain-test-');
   const w = sb.newMod('ModA');
   sb.git(w, 'checkout', '-q', '-b', 'master-1.20-lts');
@@ -46,14 +47,25 @@ function setup({ conflict = false, withNew = false, releases = true } = {}) {
     'resources/changelog/1.20.1-1.0.0.txt': `${HEADER}Initial 1.20.1 release\n`,
   });
   if (releases) sb.git(w, 'tag', '1.20.1-1.0.0');
-  sb.git(w, 'checkout', '-q', '-b', 'master-1.21-lts');
-  sb.commit(w, 'Port to 1.21', {
-    'gradle.properties': props('1.21.1', '2.0.0'),
-    'resources/changelog/1.21.1-2.0.0.txt': `${HEADER}Initial 1.21.1 release\n`,
-  });
-  if (releases) sb.git(w, 'tag', '1.21.1-2.0.0');
-  if (conflict) sb.commit(w, 'Change A on 1.21', { 'src/main/java/A.java': 'a-1.21\n' });
-  const branches = ['master-1.20-lts', 'master-1.21-lts'];
+  const branches = ['master-1.20-lts'];
+  if (skip21) {
+    sb.git(w, 'checkout', '-q', '-b', 'master-26');
+    sb.commit(w, 'Port to 26', {
+      'gradle.properties': props('26.3', '3.0.0'),
+      'resources/changelog/26.3-3.0.0.txt': `${HEADER}Initial 26.3 release\n`,
+    });
+    sb.git(w, 'tag', '26.3-3.0.0');
+    branches.push('master-26');
+  } else {
+    sb.git(w, 'checkout', '-q', '-b', 'master-1.21-lts');
+    sb.commit(w, 'Port to 1.21', {
+      'gradle.properties': props('1.21.1', '2.0.0'),
+      'resources/changelog/1.21.1-2.0.0.txt': `${HEADER}Initial 1.21.1 release\n`,
+    });
+    if (releases) sb.git(w, 'tag', '1.21.1-2.0.0');
+    if (conflict) sb.commit(w, 'Change A on 1.21', { 'src/main/java/A.java': 'a-1.21\n' });
+    branches.push('master-1.21-lts');
+  }
   if (withNew) {
     sb.git(w, 'checkout', '-q', '-b', 'master-26');
     sb.commit(w, 'Port to 26', { 'gradle.properties': props('26.3', '3.0.0') });
@@ -68,8 +80,13 @@ function setup({ conflict = false, withNew = false, releases = true } = {}) {
     { dir: sb.path('mc21-lts'), branch: 'master-1.21-lts' },
   ];
   sb.checkout('mc20-lts', 'ModA', 'master-1.20-lts');
-  sb.checkout('mc21-lts', 'ModA', 'master-1.21-lts');
+  if (!skip21) sb.checkout('mc21-lts', 'ModA', 'master-1.21-lts');
   sb.write(sb.path('mc21-lts', '.upmerge-src-branch'), 'master-1.20-lts\n');
+  if (skip21) {
+    versions.push({ dir: sb.path('mc26'), branch: 'master-26' });
+    sb.checkout('mc26', 'ModA', 'master-26');
+    sb.write(sb.path('mc26', '.upmerge-src-branch'), 'master-1.21-lts\n');
+  }
   if (withNew) {
     versions.push({ dir: sb.path('mc26'), branch: 'master-26' });
     sb.checkout('mc26', 'ModA', 'master-26');
@@ -192,6 +209,67 @@ test('starts at the given version', () => {
   assert.deepStrictEqual(originTags(), ['1.20.1-1.0.0', '1.21.1-2.0.0', '1.21.1-2.0.1']);
   assert.ok(!log().includes('mc20-lts'));
   assert.strictEqual(changelog('mc21-lts', '1.21.1-2.0.1'), `${HEADER}Fixes:\n* Fix crash\n`);
+});
+
+test('upmerges past a version that the mod skips, as origin has no branch for it', () => {
+  setup({ skip21: true });
+  // Start, bump 1.20, bump 26.
+  const r = chain(['ModA'], 'y\n\n\n');
+  assert.strictEqual(r.code, 0, r.out + r.err);
+  assert.match(r.out, /\n {2}26 {8}last release 26\.3-3\.0\.0, 1 to upmerge, upmerged from 1\.20-lts as ModA skips 1\.21-lts\n/);
+  assert.match(r.out, /Upmerging origin\/master-1\.20-lts into master-26\.\.\./);
+  assert.deepStrictEqual(originTags(), ['1.20.1-1.0.0', '1.20.1-1.0.1', '26.3-3.0.0', '26.3-3.0.1']);
+  assert.strictEqual(originHead('master-26'), localHead('mc26'));
+  // Carried over from the 1.20 release that the chain just made.
+  assert.strictEqual(changelog('mc26', '26.3-3.0.1'), `${HEADER}Fixes:\n* Fix crash\n`);
+  assert.match(log(), /^review mc26: /m);
+  assert.match(r.out, /26 {8}released 26\.3-3\.0\.1 \(patch\), build ok, review: no changes\n/);
+});
+
+test('rehearses past a version that the mod skips', () => {
+  setup({ skip21: true });
+  const r = chain(['--rehearse', 'ModA'], 'y\n\n\n');
+  assert.strictEqual(r.code, 0, r.out + r.err);
+  assert.match(r.out, /upmerged from 1\.20-lts as ModA skips 1\.21-lts/);
+  assert.match(r.out, /tag 26\.3-3\.0\.1, changelog:\n[\s\S]*? {6}\| \* Fix crash\n/);
+  assert.deepStrictEqual(originTags(), ['1.20.1-1.0.0', '26.3-3.0.0']);
+});
+
+test('refuses to upmerge past a missing checkout of a branch that origin has', () => {
+  setup({ withNew: true });
+  fs.rmSync(sb.path('mc21-lts', 'ModA'), { recursive: true, force: true });
+  const r = chain(['ModA'], 'y\n');
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /ModA has no checkout for 1\.21-lts, between 1\.20-lts and 26, but origin has master-1\.21-lts\.\n/);
+  assert.ok(r.err.includes(`Clone it into ${sb.path('mc21-lts', 'ModA')} first.`), r.err);
+  assert.deepStrictEqual(originTags(), ['1.20.1-1.0.0', '1.21.1-2.0.0']);
+});
+
+test('cc-upmerge takes the version below one that origin has no branch for', () => {
+  setup({ skip21: true });
+  const mc26 = sb.path('mc26', 'ModA');
+  const env = { CC_HELPERS_CONFIG: sb.path('cc-helpers.json') };
+  let r = sb.run('cc-upmerge', [], { cwd: mc26 });
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /origin has no master-1\.21-lts, and without the config it can't tell which branch is below it/);
+
+  r = sb.run('cc-upmerge', [], { cwd: mc26, env });
+  assert.strictEqual(r.code, 0, r.out + r.err);
+  assert.match(r.out, /origin has no master-1\.21-lts, so this mod skips it: upmerging from master-1\.20-lts\./);
+  assert.match(sb.git(mc26, 'log', '--format=%s', '-2'), /^Merge remote-tracking branch 'origin\/master-1\.20-lts' into master-26\nFix crash\n/);
+
+  // The draft carries entries over from the same branch.
+  r = sb.run('cc-changelog-draft', [], { cwd: mc26, env });
+  assert.strictEqual(r.code, 0, r.err);
+  assert.match(r.out, /Fixes:\n# from master-1\.20-lts, not released there yet\n\* Fix crash\n/);
+});
+
+test('cc-upmerge upmerges from the given branch', () => {
+  setup({ skip21: true });
+  const mc26 = sb.path('mc26', 'ModA');
+  const r = sb.run('cc-upmerge', ['master-1.20-lts'], { cwd: mc26 });
+  assert.strictEqual(r.code, 0, r.out + r.err);
+  assert.match(sb.git(mc26, 'log', '--format=%s', '-1'), /^Merge remote-tracking branch 'origin\/master-1\.20-lts' into master-26\n/);
 });
 
 test('makes the upmerge commit without opening an editor', () => {

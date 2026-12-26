@@ -4,7 +4,7 @@ Scripts to help automate Cyclops mod releases.
 ## Setup
 
 Add `bin/` to your `PATH`.
-The Node.js scripts (`cc-dashboard`, `cc-mark`, `cc-changelog-draft`, `cc-changelog-finalize`, `cc-build`, `cc-release-chain`, `cc-update-versions`) need Node.js 18 or higher.
+The Node.js scripts (`cc-dashboard`, `cc-mark`, `cc-changelog-draft`, `cc-changelog-finalize`, `cc-build`, `cc-release-chain`, `cc-update-versions`, `cc-upmerge`) need Node.js 18 or higher.
 `cc-update-versions` also needs `npm install` in `bin/`.
 
 ### Config
@@ -25,6 +25,7 @@ Start from [`cc-helpers.example.json`](cc-helpers.example.json):
 
 - `versions`: the maintained MC versions, from lowest to highest.
   Each `dir` holds one git checkout per mod, named after the mod (e.g. `~/mc20-lts/IntegratedDynamics`).
+  A mod that skips an MC version (e.g. no `master-26-lts` branch on origin) has no checkout there: it is upmerged from the version below it.
   A version's name is its branch without `master-` (e.g. `1.20-lts`), unless you set `name`.
   Checkouts not named after their origin repository (e.g. a temporary copy) are skipped.
 - `jobs` (optional): how many repos to process in parallel. Default: 8.
@@ -193,7 +194,7 @@ Fixes:
 #   39a62925b Make battery-related game tests more robust (only dev files)
 ```
 
-- Commits upmerged from the branch in `../.upmerge-src-branch` reuse the entries of the source release that contains them.
+- Commits upmerged from the branch in `../.upmerge-src-branch` (or from the version below it, for a mod that skips that version) reuse the entries of the source release that contains them.
 - Other commits are drafted from their message: `Closes #x`-style lines are folded into the entry, the rest of the body is indented, and the section is picked from the first word (Fix, Remove, ... go to Fixes; Add, Allow, Show, ... to Additions; the rest to Changes).
 - `Bump compat version` commits contribute the entries listed in their message, and translation commits become "Add translations through Crowdin".
 - Entries that are already in an earlier changelog of the same MC version are left out (e.g. backports).
@@ -208,6 +209,12 @@ To use the same settings for your own Gradle commands in a terminal:
 ```bash
 eval "$(cc-build --env)"
 ```
+
+## cc-upmerge
+
+Upmerges into the mod checkout in the current dir: fetches the branch in `../.upmerge-src-branch` from origin and merges it.
+If origin has no such branch, as the mod skips that MC version, it upmerges from the next lower version in the config that origin has.
+`cc-upmerge <branch>` upmerges from that branch instead.
 
 ## cc-release-chain
 
@@ -224,7 +231,7 @@ Without a version, it starts at the lowest version with unreleased changes.
 It first shows the chain and asks to start, then does this for each version, in order:
 
 1. **Sync**: checks the branch, fetches, and fast-forwards. Unpushed local commits are only released after you confirm.
-2. **Upmerge** from the version below (`cc-upmerge`). On conflicts, it starts `claude upmerge`; exit Claude when it's done.
+2. **Upmerge** from the version below (`cc-upmerge`), or from the one below a version that the mod skips. On conflicts, it starts `claude upmerge`; exit Claude when it's done.
 3. **Build** with the version's `gradleOpts`, logging to `.git/cc-release-chain/build.log`.
    If it fails, it shows the end of the log and lets you retry, ask Claude to fix it, skip the build, or abort.
 4. **Review**: after a clean upmerge, Claude reviews it headless, with its output in magenta. If Claude changed files, you see the diff and choose to commit them (then it builds again) or revert them.
@@ -239,6 +246,9 @@ Options:
 - `--no-review`, `--no-build`: skip the Claude review or the build.
 
 Versions without a release on their MC version yet (e.g. a new MC version) only get the upmerge pushed, and so do versions where nothing user-facing changed, and mods without any release (like the compat mods). At the end, it prints a summary per version.
+
+A mod may skip an MC version, like a mod without a 26-lts release: with no checkout for that version and no branch for it on origin, the chain upmerges from the version below it (e.g. 1.21-lts into 26).
+If origin does have the branch, the chain refuses to start, as upmerging past it would leave that branch behind: clone it first.
 
 You can stop at any prompt (or with Ctrl-C) and run the same command again to continue: the upmerge, a passed build, a review and your edited draft are kept.
 
