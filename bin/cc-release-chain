@@ -243,7 +243,7 @@ async function upmerge(ctx) {
     return state.upmerge || 'already';
   }
   console.log(`Upmerging origin/${ctx.src} into ${version.branch}...`);
-  // For carryProps: what origin/src has new since the last upmerge.
+  // For updateDeps: what origin/src has new since the last upmerge.
   const base = await gitOrNull(repo, ['merge-base', 'HEAD', `refs/remotes/origin/${ctx.src}`]);
   state.upmergeFrom = base ? { base: base.trim(), head: (await git(repo, ['rev-parse', `refs/remotes/origin/${ctx.src}`])).trim() } : null;
   delete state.carried;
@@ -294,13 +294,13 @@ async function depBuild(ctx, dep) {
   return { version: `${props.mod_version}-${built.build}`, oid: built.oid, warnings };
 }
 
-// This version's value for a dependency that origin/src updated, or null to leave it.
-async function chooseDepValue(ctx, dep, change, current) {
-  const { version, src, ui } = ctx;
+// This version's value for a dependency that origin/src updated, or null to leave it. `found` is
+// its newest build, as looked up already.
+async function chooseDepValue(ctx, dep, change, current, found) {
+  const { version, ui } = ctx;
   step(ctx, `updating ${dep}`);
-  console.log(`origin/${src} updated ${dep}: ${change.key} ${change.from === null ? '(new)' : change.from} -> ${change.to}.`);
-  for (;;) {
-    const found = await depBuild(ctx, dep);
+  for (;; found = null) {
+    found = found || (await depBuild(ctx, dep));
     const value = found.version ? withVersion(current, found.version) : null;
     if (found.version) console.log(`The newest build of ${dep} for ${version.branch} is ${found.version} (${found.oid.slice(0, 7)}).`);
     for (const w of found.warnings) console.log(c.yellow(`  ${w}`));
@@ -326,49 +326,157 @@ async function chooseDepValue(ctx, dep, change, current) {
   }
 }
 
+// Looks up the newest builds of `candidates` ({ dep, key, current, change }, with `change` the update
+// of origin/src for a dependency it updated, else only a newer build is offered), shows them in one
+// table, and asks once about them all. Returns a Map of key -> value to set; a dependency that
+// origin/src updated but that isn't in it is skipped.
+async function chooseBuilds(ctx, candidates) {
+  const { version, src, ui } = ctx;
+  step(ctx, 'checking dependency builds');
+  const chosen = new Map();
+  for (;;) {
+    const found = await Promise.all(candidates.map(x => depBuild(ctx, x.dep)));
+    const rows = [];
+    candidates.forEach((x, i) => {
+      const value = found[i].version ? withVersion(x.current, found[i].version) : null;
+      const row = { ...x, found: found[i], value };
+      if (!x.change) {
+        if (value && compareDepVersions(value, x.current) > 0) rows.push(row);
+        else if (!value) for (const w of found[i].warnings) console.log(c.yellow(`${x.dep}: ${w}`));
+      } else if (value === x.current && !found[i].warnings.length) {
+        console.log(`${x.key} on ${version.branch} already has the newest build of ${x.dep}.`);
+        chosen.set(x.key, value);
+      } else rows.push(row);
+    });
+    if (!rows.length) return chosen;
+    console.log(`Dependency builds for ${version.branch}:`);
+    const width = Math.max(...rows.map(r => r.key.length));
+    for (const r of rows) {
+      const notes = [r.found.oid && r.found.oid.slice(0, 7), r.change && `updated on origin/${src}`].filter(Boolean);
+      console.log(`  ${r.key.padEnd(width)}  ${r.current} -> ${r.value || '(no build)'}${notes.length ? c.dim(` (${notes.join(', ')})`) : ''}`);
+      for (const w of r.found.warnings) console.log(c.yellow(`    ${w}`));
+    }
+    const settable = rows.filter(r => r.value);
+    const choices = settable.length
+      ? [{ key: 'y', label: settable.length < rows.length ? `[y]es, set the ${settable.length} with a build` : rows.length > 1 ? '[y]es, set all' : '[y]es', value: 'yes' }]
+      : [];
+    choices.push(
+      { key: 'p', label: '[p]ick one by one', value: 'pick' },
+      { key: 'r', label: '[r]echeck', value: 'recheck' },
+      { key: 's', label: '[s]kip all', value: 'skip' },
+      { key: 'a', label: '[a]bort', value: 'abort' },
+    );
+    let def = 'pick';
+    if (rows.every(r => r.value && !r.found.warnings.length)) def = 'yes';
+    else if (rows.some(r => r.value && r.found.warnings.length)) def = 'recheck';
+    const answer = await ui.choose(rows.length === 1 ? 'Set this build?' : 'Set these builds?', choices, def);
+    if (answer === 'yes') {
+      for (const r of settable) chosen.set(r.key, r.value);
+      return chosen;
+    }
+    if (answer === 'skip') return chosen;
+    if (answer === 'abort') throw new Abort('Stopped to update dependencies first');
+    if (answer === 'pick') {
+      for (const r of rows) {
+        const value = r.change
+          ? await chooseDepValue(ctx, r.dep, r.change, r.current, r.found)
+          : await chooseNewerBuild(ctx, r.dep, r.key, r.current, r.found);
+        if (value !== null) chosen.set(r.key, value);
+      }
+      return chosen;
+    }
+    candidates = rows;
+  }
+}
+
 // gradle.properties keeps this branch's own values on upmerges (merge=ours in .gitattributes), so
 // what origin/src changed there is left out. Dependencies on other mods get this version's own
-// builds of them; other changes are shown, to carry over by hand. Goes into the upmerge commit.
-async function carryProps(ctx) {
+// builds of them, in the upmerge commit; other changes are shown, to carry over by hand.
+// If this version will be released, also on the lowest version, it also offers the newest builds
+// of the other mods it depends on: in the upmerge commit if it isn't pushed yet, else in a commit of
+// their own. All dependency builds are asked about at once.
+async function updateDeps(ctx, merged) {
   const { repo, version, ui, state, src, mod, depFound, result } = ctx;
-  const changes = changedProps(await readPropsAt(repo, state.upmergeFrom.base), await readPropsAt(repo, state.upmergeFrom.head));
+  const carrying = (merged === 'clean' || merged === 'conflict') && state.upmergeFrom && !state.carried;
+  const bumping = !ctx.upmergeOnly && !state.bumped && (await willRelease(ctx));
+  if (!carrying && !bumping) return;
   const file = path.join(repo, propsFileName(repo));
   const name = path.basename(file);
   const here = readWorkingProps(repo);
-  const deps = new Map(depFound.mods.filter(m => m !== mod).map(m => [depKey(m), m]));
-  const carry = { set: [], skipped: [], left: [] };
-  for (const change of changes) {
-    if (here[change.key] === change.to) continue;
-    const dep = deps.get(change.key);
-    if (!dep || !(change.key in here)) {
-      carry.left.push(change);
-      continue;
+  const carried = [];
+  const left = [];
+  if (carrying) {
+    const deps = new Map(depFound.mods.filter(m => m !== mod).map(m => [depKey(m), m]));
+    const changes = changedProps(await readPropsAt(repo, state.upmergeFrom.base), await readPropsAt(repo, state.upmergeFrom.head));
+    for (const change of changes) {
+      if (here[change.key] === change.to) continue;
+      const dep = deps.get(change.key);
+      if (!dep || !(change.key in here)) {
+        left.push(change);
+        continue;
+      }
+      console.log(`origin/${src} updated ${dep}: ${change.key} ${change.from === null ? '(new)' : change.from} -> ${change.to}.`);
+      carried.push({ dep, key: change.key, current: here[change.key], change });
     }
-    const value = await chooseDepValue(ctx, dep, change, here[change.key]);
-    if (value === null) {
-      carry.skipped.push(change);
-      continue;
+  }
+  let bumps = [];
+  if (bumping) {
+    const asked = new Set([...(state.carried ? [...state.carried.set, ...state.carried.skipped] : []), ...carried].map(x => x.key));
+    const deps = [...depFound.byVersion[version.index]]
+      .filter(m => m !== mod && depKey(m) in here && !asked.has(depKey(m)))
+      .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+    if (deps.length && !githubToken()) {
+      console.log(c.yellow(`There is no GitHub token to look for newer builds of ${deps.join(', ')}: run gh auth login, or set GH_TOKEN.`));
+    } else {
+      bumps = deps.map(dep => ({ dep, key: depKey(dep), current: here[depKey(dep)] }));
     }
-    if (value === here[change.key]) continue;
-    fs.writeFileSync(file, setProp(fs.readFileSync(file, 'utf8'), change.key, value));
-    carry.set.push({ key: change.key, from: here[change.key], to: value });
   }
-  if (carry.left.length) {
-    step(ctx, `checking ${name}`);
-    console.log(c.yellow(`origin/${src} also changed these, which the upmerge left out, as ${name} keeps the values of ${version.branch}:`));
-    for (const l of carry.left) console.log(`  ${l.key}: ${l.from === null ? '(new)' : l.from} -> ${l.to}`);
-    const answer = await ui.choose('Does this version need its own update of them?', [
-      { key: 'c', label: '[c]ontinue without them', value: 'continue' },
-      { key: 'e', label: `[e]dit ${name}`, value: 'edit' },
-      { key: 'a', label: '[a]bort', value: 'abort' },
-    ], 'continue');
-    if (answer === 'abort') throw new Abort(`Stopped to update ${name} by hand`);
-    if (answer === 'edit') openEditor(ctx, file, name);
-  }
-  await commitProps(ctx, `Update ${name} after upmerging ${src}`);
-  if (carry.set.length) result.carried = carry.set.map(x => `${x.key} ${x.to}`).join(', ');
-  state.carried = carry;
+  const chosen = carried.length || bumps.length ? await chooseBuilds(ctx, [...carried, ...bumps]) : new Map();
+  // A rerun continues with the uncommitted changes, instead of refusing to start, if a commit fails.
   saveState(ctx);
+  const write = list => {
+    for (const x of list) if (chosen.has(x.key)) fs.writeFileSync(file, setProp(fs.readFileSync(file, 'utf8'), x.key, chosen.get(x.key)));
+  };
+
+  if (carrying) {
+    write(carried);
+    const carry = { set: [], skipped: [], left };
+    for (const x of carried) {
+      if (!chosen.has(x.key)) carry.skipped.push(x.change);
+      else if (chosen.get(x.key) !== x.current) carry.set.push({ key: x.key, from: x.current, to: chosen.get(x.key) });
+    }
+    if (left.length) {
+      step(ctx, `checking ${name}`);
+      console.log(c.yellow(`origin/${src} also changed these, which the upmerge left out, as ${name} keeps the values of ${version.branch}:`));
+      for (const l of left) console.log(`  ${l.key}: ${l.from === null ? '(new)' : l.from} -> ${l.to}`);
+      const answer = await ui.choose('Does this version need its own update of them?', [
+        { key: 'c', label: '[c]ontinue without them', value: 'continue' },
+        { key: 'e', label: `[e]dit ${name}`, value: 'edit' },
+        { key: 'a', label: '[a]bort', value: 'abort' },
+      ], 'continue');
+      if (answer === 'abort') throw new Abort(`Stopped to update ${name} by hand`);
+      if (answer === 'edit') openEditor(ctx, file, name);
+    }
+    await commitProps(ctx, `Update ${name} after upmerging ${src}`);
+    if (carry.set.length) result.carried = carry.set.map(x => `${x.key} ${x.to}`).join(', ');
+    state.carried = carry;
+    saveState(ctx);
+  }
+
+  if (bumping) {
+    write(bumps);
+    // Against HEAD, to also commit the bumps of an earlier run whose commit failed.
+    const committed = await readPropsAt(repo, 'HEAD');
+    const now = readWorkingProps(repo);
+    const bumped = bumps.map(x => x.key).filter(k => now[k] !== committed[k])
+      .map(k => ({ key: k, from: k in committed ? committed[k] : null, to: now[k] }));
+    if (bumped.length) {
+      await commitProps(ctx, bumpMessage(bumped));
+      result.bumped = bumped.map(x => `${x.key} ${x.to}`).join(', ');
+    }
+    state.bumped = bumped;
+    saveState(ctx);
+  }
 }
 
 async function commitChanges(ctx, what, defaultMessage) {
@@ -437,7 +545,7 @@ async function buildUntilOk(ctx) {
   }
 }
 
-// For the review: what carryProps did with the gradle.properties changes of origin/src.
+// For the review: what updateDeps did with the gradle.properties changes of origin/src.
 function propsContext(ctx) {
   const carry = ctx.state.carried || { set: [], skipped: [], left: [] };
   const bumped = ctx.state.bumped || [];
@@ -616,11 +724,12 @@ async function willRelease(ctx) {
   return pending.userFacing.length > 0;
 }
 
-// This version's newest build of `dep` if it is newer than `current` and wanted, else null.
-async function chooseNewerBuild(ctx, dep, key, current) {
+// This version's newest build of `dep` if it is newer than `current` and wanted, else null. `found`
+// is its newest build, as looked up already.
+async function chooseNewerBuild(ctx, dep, key, current, found) {
   const { version, ui } = ctx;
-  for (;;) {
-    const found = await depBuild(ctx, dep);
+  for (;; found = null) {
+    found = found || (await depBuild(ctx, dep));
     const value = found.version ? withVersion(current, found.version) : null;
     if (!value) {
       for (const w of found.warnings) console.log(c.yellow(`  ${w}`));
@@ -644,45 +753,6 @@ async function chooseNewerBuild(ctx, dep, key, current) {
     if (answer === 'skip') return null;
     if (answer === 'abort') throw new Abort(`Stopped to update ${dep} first`);
   }
-}
-
-// Offers this version's newest builds of the mods it depends on that gradle.properties is behind
-// on, also on the lowest version. Only when this version will be released, so a bump isn't pushed
-// on its own; the dependencies that carryProps just asked about are left out.
-async function bumpDeps(ctx) {
-  const { repo, version, state, mod, depFound, result } = ctx;
-  if (state.bumped || !(await willRelease(ctx))) return;
-  const file = path.join(repo, propsFileName(repo));
-  const asked = new Set(state.carried ? [...state.carried.set, ...state.carried.skipped].map(x => x.key) : []);
-  const here = readWorkingProps(repo);
-  const deps = [...depFound.byVersion[version.index]]
-    .filter(m => m !== mod && depKey(m) in here && !asked.has(depKey(m)))
-    .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
-  if (deps.length) {
-    step(ctx, 'checking dependency builds');
-    if (!githubToken()) {
-      console.log(c.yellow(`There is no GitHub token to look for newer builds of ${deps.join(', ')}: run gh auth login, or set GH_TOKEN.`));
-    } else {
-      for (const dep of deps) {
-        const key = depKey(dep);
-        const value = await chooseNewerBuild(ctx, dep, key, readWorkingProps(repo)[key]);
-        if (value === null) continue;
-        // A rerun continues with the uncommitted change, instead of refusing to start, if its commit fails.
-        saveState(ctx);
-        fs.writeFileSync(file, setProp(fs.readFileSync(file, 'utf8'), key, value));
-      }
-    }
-  }
-  // Against HEAD, to also commit the bumps of an earlier run whose commit failed.
-  const committed = await readPropsAt(repo, 'HEAD');
-  const now = readWorkingProps(repo);
-  const bumped = deps.map(depKey).filter(k => now[k] !== committed[k]).map(k => ({ key: k, from: k in committed ? committed[k] : null, to: now[k] }));
-  if (bumped.length) {
-    await commitProps(ctx, bumpMessage(bumped));
-    result.bumped = bumped.map(x => `${x.key} ${x.to}`).join(', ');
-  }
-  state.bumped = bumped;
-  saveState(ctx);
 }
 
 // Warns when a dependency in the same version dir has unreleased changes or a running chain.
@@ -803,8 +873,7 @@ async function releaseVersion(ctx) {
   await sync(ctx);
   if (await pushUnpushedTag(ctx)) return;
   const merged = await upmerge(ctx);
-  if ((merged === 'clean' || merged === 'conflict') && ctx.state.upmergeFrom && !ctx.state.carried) await carryProps(ctx);
-  if (!ctx.upmergeOnly) await bumpDeps(ctx);
+  await updateDeps(ctx, merged);
   await buildAndReview(ctx, merged);
   if (ctx.upmergeOnly) {
     await pushUpmerge(ctx, 'this mod is only upmerged, it has no releases');

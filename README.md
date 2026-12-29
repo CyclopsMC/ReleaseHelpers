@@ -232,7 +232,7 @@ It first shows the chain and asks to start, then does this for each version, in 
 
 1. **Sync**: checks the branch, fetches, and fast-forwards. Unpushed local commits are only released after you confirm.
 2. **Upmerge** from the version below (`cc-upmerge`), or from the one below a version that the mod skips. On conflicts, it starts `claude upmerge`; exit Claude when it's done.
-3. **Dependency builds**: if this version will be released, it checks each mod this one depends on (a `<mod>_version` property, with a checkout of that mod for this version) for a newer CI build on this version, also on the lowest version. It offers to set each newer one, in the upmerge commit if there is one, else in a commit of its own. Dependencies the upmerge already asked about are left out.
+3. **Dependency builds**: for the mods this one depends on (a `<mod>_version` property, with a checkout of that mod for this version), it looks up this version's newest CI build of the ones the upmerge updated, and, if this version will be released (also on the lowest version), of the others too. It shows the builds to set in one table, with any warnings, and asks once: set them all, pick one by one, recheck, or skip them all. They go in the upmerge commit if there is one, else in a commit of their own.
 4. **Build** with the version's `gradleOpts`, logging to `.git/cc-release-chain/build.log`.
    If it fails, it shows the end of the log and lets you retry, ask Claude to fix it, skip the build, or abort.
 5. **Review**: after a clean upmerge, Claude reviews it headless, with its output in magenta. If Claude changed files, you see the diff and choose to commit them (then it builds again) or revert them.
