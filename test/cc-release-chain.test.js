@@ -8,7 +8,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { createSandbox } = require('./helpers');
 const { commitBuild, branchBuilds } = require('../bin/lib/github');
-const { withVersion, compareDepVersions, setProp, depKey, changedProps } = require('../bin/lib/props');
+const { withVersion, compareDepVersions, setProp, depKey, changedProps, bumpMessage } = require('../bin/lib/props');
 
 const HEADER = "As always, don't forget to backup your world before updating!\n\n";
 const props = (mc, mod) => `mod_version=${mod}\nminecraft_version=${mc}\n`;
@@ -621,6 +621,48 @@ test("doesn't offer a dependency build that isn't newer, and puts a bump in the 
   } finally {
     github.stop();
   }
+});
+
+test('commits the bumps of an earlier run whose commit was refused', async () => {
+  const github = await startGithub(setupNewerDep());
+  // A commit-msg hook that refuses commits while CC_TEST_REFUSE_COMMIT is set.
+  const hooks = sb.path('hooks');
+  sb.write(path.join(hooks, 'commit-msg'), '#!/bin/sh\nif [ -n "$CC_TEST_REFUSE_COMMIT" ]; then echo "Error: refused"; exit 1; fi\n');
+  fs.chmodSync(path.join(hooks, 'commit-msg'), 0o755);
+  fs.appendFileSync(sb.env.GIT_CONFIG_GLOBAL, `[core]\n\thooksPath = ${hooks}\n`);
+  try {
+    // Start, set Mod-Compat (default): the commit is refused.
+    const r1 = chain(['ModA'], 'y\n\n', { ...github.env, CC_TEST_REFUSE_COMMIT: '1' });
+    assert.notStrictEqual(r1.code, 0, r1.out + r1.err);
+    assert.match(r1.out + r1.err, /Error: refused/);
+    // Start, bump 1.20; 1.21: skip Mod-Compat, bump. Nothing to ask about on 1.20 any more.
+    const r2 = chain(['ModA'], 'y\n\ns\n\n', github.env);
+    assert.strictEqual(r2.code, 0, r2.out + r2.err);
+    assert.ok(!/newer than modcompat_version 1\.20/.test(r2.out), r2.out);
+    const mc20 = sb.path('mc20-lts', 'ModA');
+    assert.match(sb.git(mc20, 'log', '--format=%s', '-3'), /^Bump mod version\nBump modcompat_version to 1\.20\.1-1\.1\.0-15\nUse Mod-Compat\n/);
+    assert.doesNotMatch(sb.git(mc20, 'show', '--format=', 'HEAD', '--', 'gradle.properties'), /^[+-]modcompat_version/m);
+    assert.match(originProps('master-1.20-lts'), /^modcompat_version=1\.20\.1-1\.1\.0-15$/m);
+  } finally {
+    github.stop();
+  }
+});
+
+test('keeps the subject of a dependency bump commit within 50 chars and its lines within 72', () => {
+  assert.strictEqual(bumpMessage([{ key: 'modcompat_version', to: '1.20.1-1.1.0-15' }]), 'Bump modcompat_version to 1.20.1-1.1.0-15');
+  assert.strictEqual(bumpMessage([{ key: 'integratedterminalscompat_version', to: '26.1.2-neoforge:1.1.0-190' }]),
+    'Bump integratedterminalscompat_version\n\n* integratedterminalscompat_version to 26.1.2-neoforge:1.1.0-190');
+  const message = bumpMessage([
+    { key: 'commoncapabilities_version', to: '2.12.2-492' },
+    { key: 'cyclopscore_version', to: '1.31.1-1409' },
+    { key: 'integrateddynamics_version', to: '1.40.5-2747' },
+    { key: 'integratedtunnels_version', to: '1.13.4-951' },
+  ]);
+  assert.strictEqual(message, 'Bump dependency versions\n\n'
+    + '* commoncapabilities_version to 2.12.2-492\n'
+    + '* cyclopscore_version to 1.31.1-1409\n'
+    + '* integrateddynamics_version to 1.40.5-2747\n'
+    + '* integratedtunnels_version to 1.13.4-951');
 });
 
 test('compares the versions of dependency builds', () => {

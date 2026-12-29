@@ -10,7 +10,7 @@ const { loadConfig } = require('./lib/config');
 const { git, gitOrNull } = require('./lib/git');
 const { discoverMods, checkVersionDirs, cellStatus, cellUserFacing, isUpmergeOnly, originUrl } = require('./lib/status');
 const { listCommits, partition, withBranch } = require('./lib/commits');
-const { readWorkingProps, readPropsAt, cyclopsVersion, propsFileName, depKey, changedProps, withVersion, compareDepVersions, setProp } = require('./lib/props');
+const { readWorkingProps, readPropsAt, cyclopsVersion, propsFileName, depKey, changedProps, withVersion, compareDepVersions, setProp, bumpMessage } = require('./lib/props');
 const { githubRepo, githubToken, branchBuilds } = require('./lib/github');
 const { draftChangelog, finalizeChangelog, suggestBump } = require('./lib/changelog');
 const { runBuild, buildEnv, buildEnabled, buildCommand } = require('./lib/build');
@@ -592,7 +592,7 @@ async function placeChangelog(ctx, bump, text) {
 async function commitProps(ctx, message) {
   const { repo, version } = ctx;
   const file = path.join(repo, propsFileName(repo));
-  if ((await gitOrNull(repo, ['diff', '--quiet', '--', file])) !== null) return;
+  if ((await gitOrNull(repo, ['diff', '--quiet', 'HEAD', '--', file])) !== null) return;
   await git(repo, ['add', '--', file]);
   const merge = (await gitOrNull(repo, ['rev-parse', '-q', '--verify', 'HEAD^2'])) !== null;
   const pushed = (await gitOrNull(repo, ['merge-base', '--is-ancestor', 'HEAD', `refs/remotes/origin/${version.branch}`])) !== null;
@@ -658,7 +658,6 @@ async function bumpDeps(ctx) {
   const deps = [...depFound.byVersion[version.index]]
     .filter(m => m !== mod && depKey(m) in here && !asked.has(depKey(m)))
     .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
-  const bumped = [];
   if (deps.length) {
     step(ctx, 'checking dependency builds');
     if (!githubToken()) {
@@ -666,16 +665,20 @@ async function bumpDeps(ctx) {
     } else {
       for (const dep of deps) {
         const key = depKey(dep);
-        const current = readWorkingProps(repo)[key];
-        const value = await chooseNewerBuild(ctx, dep, key, current);
+        const value = await chooseNewerBuild(ctx, dep, key, readWorkingProps(repo)[key]);
         if (value === null) continue;
+        // A rerun continues with the uncommitted change, instead of refusing to start, if its commit fails.
+        saveState(ctx);
         fs.writeFileSync(file, setProp(fs.readFileSync(file, 'utf8'), key, value));
-        bumped.push({ key, from: current, to: value });
       }
     }
   }
+  // Against HEAD, to also commit the bumps of an earlier run whose commit failed.
+  const committed = await readPropsAt(repo, 'HEAD');
+  const now = readWorkingProps(repo);
+  const bumped = deps.map(depKey).filter(k => now[k] !== committed[k]).map(k => ({ key: k, from: k in committed ? committed[k] : null, to: now[k] }));
   if (bumped.length) {
-    await commitProps(ctx, `Bump ${bumped.map(x => `${x.key} to ${x.to}`).join(', ')}`);
+    await commitProps(ctx, bumpMessage(bumped));
     result.bumped = bumped.map(x => `${x.key} ${x.to}`).join(', ');
   }
   state.bumped = bumped;

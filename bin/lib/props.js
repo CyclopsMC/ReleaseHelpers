@@ -86,4 +86,14 @@ function setProp(text, key, value) {
   return text.replace(re, (line, lead) => lead + value);
 }
 
-module.exports = { parseProps, propsFileName, readWorkingProps, readPropsAt, cyclopsVersion, depKey, changedProps, withVersion, compareDepVersions, setProp };
+// The commit message for dependency bumps ([{ key, to }]): a subject of at most 50 chars, with the
+// bumps listed in the body if they don't fit there, as commit hooks may refuse longer lines.
+function bumpMessage(bumped) {
+  const items = bumped.map(x => `${x.key} to ${x.to}`);
+  const subject = `Bump ${items.join(', ')}`;
+  if (subject.length <= 50) return subject;
+  const short = bumped.length === 1 ? `Bump ${bumped[0].key}` : 'Bump dependency versions';
+  return `${short}\n\n${items.map(i => `* ${i}`).join('\n')}`;
+}
+
+module.exports = { parseProps, propsFileName, readWorkingProps, readPropsAt, cyclopsVersion, depKey, changedProps, withVersion, compareDepVersions, setProp, bumpMessage };
