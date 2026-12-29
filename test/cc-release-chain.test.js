@@ -8,7 +8,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { createSandbox } = require('./helpers');
 const { commitBuild, branchBuilds } = require('../bin/lib/github');
-const { withVersion, compareDepVersions, setProp, depKey, changedProps } = require('../bin/lib/props');
+const { withVersion, compareDepVersions, setProp, depKey, changedProps, bumpMessage } = require('../bin/lib/props');
 
 const HEADER = "As always, don't forget to backup your world before updating!\n\n";
 const props = (mc, mod) => `mod_version=${mod}\nminecraft_version=${mc}\n`;
@@ -423,7 +423,8 @@ const file = process.argv[2];
 require('http').createServer((req, res) => {
   fs.appendFileSync(file + '.log', req.url + '\\n');
   const url = new URL(req.url, 'http://localhost');
-  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const all = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const data = all.repos ? all.repos[url.pathname.split('/')[3]] || {} : all;
   const runs = Object.entries(data).flatMap(([branch, commits]) => commits
     .flatMap(c => (c.runs || []).map(r => ({ ...r, head_sha: c.oid, head_branch: branch }))))
     .map((r, i) => ({ ...r, id: i + 1 }));
@@ -515,7 +516,7 @@ test("sets a dependency that the version below updated to this version's own bui
     const r = chain(['ModA'], 'y\n\n\n\n', github.env);
     assert.strictEqual(r.code, 0, r.out + r.err);
     assert.match(r.out, /origin\/master-1\.20-lts updated Mod-Compat: modcompat_version 1\.20\.1-1\.0\.0-10 -> 1\.20\.1-1\.0\.0-12\./);
-    assert.match(r.out, /The newest build of Mod-Compat for master-1\.21-lts is 1\.0\.0-13 \(/);
+    assert.match(r.out, /\n {2}modcompat_version {2}1\.21\.1-neoforge:1\.0\.0-11 -> 1\.21\.1-neoforge:1\.0\.0-13 \([0-9a-f]{7}, updated on origin\/master-1\.20-lts\)\nSet this build\? \[y\]es \/ .*\(default: y\)/);
     assert.match(github.queries(), /^\/repos\/Test\/Mod-Compat\/commits\?sha=master-1\.21-lts&/m);
     // The format of this version stays; other changes are shown, not carried over.
     assert.strictEqual(originProps('master-1.21-lts'), props('1.21.1', '2.0.0') + 'modcompat_version=1.21.1-neoforge:1.0.0-13\njei_version=19.5\n');
@@ -538,9 +539,10 @@ test("warns when the dependency's build doesn't have the upmerge yet, and takes 
     'master-1.21-lts': [{ oid: compatHead, runs: [ciRun(11)] }],
   });
   try {
-    // Start, enter a value, continue without JEI, push the upmerge.
-    const r = chain(['ModA'], 'y\ne\n1.21.1-neoforge:1.0.0-20\n\n\n', github.env);
+    // Start, recheck, pick one by one, enter a value, continue without JEI, push the upmerge.
+    const r = chain(['ModA'], 'y\nr\np\ne\n1.21.1-neoforge:1.0.0-20\n\n\n', github.env);
     assert.strictEqual(r.code, 0, r.out + r.err);
+    assert.strictEqual(r.out.match(/Set this build\? .*\(default: r\)/g).length, 2, r.out);
     assert.match(r.out, /That build doesn't have everything of Mod-Compat on master-1\.20-lts yet: upmerge Mod-Compat first/);
     // The newest build is the one it has: nothing to say yes to.
     assert.match(r.out, /modcompat_version on master-1\.21-lts is 1\.21\.1-neoforge:1\.0\.0-11\. \[e\]nter a value \/ \[r\]echeck .*\(default: r\)/);
@@ -552,30 +554,35 @@ test("warns when the dependency's build doesn't have the upmerge yet, and takes 
 
 // ModA (released, with a fix to release on 1.20) depends on Mod-Compat, which has newer builds on
 // both versions than ModA's gradle.properties has (unless `compat` is 1.0.0), without any update
-// on the version below.
-function setupNewerDep({ compat = '1.1.0' } = {}) {
+// on the version below. With more `deps`, ModA depends on each of them in the same way, and the
+// builds are given per mod.
+function setupNewerDep({ compat = '1.1.0', deps = ['Mod-Compat'] } = {}) {
   setup();
   fs.appendFileSync(sb.env.GIT_CONFIG_GLOBAL, `[url "${sb.path('origin')}/"]\n\tinsteadOf = https://github.com/Test/\n`);
-  const c = sb.newMod('Mod-Compat');
-  sb.git(c, 'checkout', '-q', '-b', 'master-1.20-lts');
-  sb.commit(c, 'Initial', { 'gradle.properties': props('1.20.1', compat) });
-  sb.git(c, 'checkout', '-q', '-b', 'master-1.21-lts');
-  sb.commit(c, 'Port to 1.21', { 'gradle.properties': props('1.21.1', compat) });
-  sb.git(c, 'push', '-q', 'origin', 'master-1.20-lts', 'master-1.21-lts');
-  for (const [dir, branch] of [['mc20-lts', 'master-1.20-lts'], ['mc21-lts', 'master-1.21-lts']]) {
-    sb.git(sb.dir, 'clone', '-q', '-b', branch, 'https://github.com/Test/Mod-Compat.git', sb.path(dir, 'Mod-Compat'));
-  }
+  const builds = {};
+  deps.forEach((name, i) => {
+    const c = sb.newMod(name);
+    sb.git(c, 'checkout', '-q', '-b', 'master-1.20-lts');
+    sb.commit(c, 'Initial', { 'gradle.properties': props('1.20.1', compat) });
+    sb.git(c, 'checkout', '-q', '-b', 'master-1.21-lts');
+    sb.commit(c, 'Port to 1.21', { 'gradle.properties': props('1.21.1', compat) });
+    sb.git(c, 'push', '-q', 'origin', 'master-1.20-lts', 'master-1.21-lts');
+    for (const [dir, branch] of [['mc20-lts', 'master-1.20-lts'], ['mc21-lts', 'master-1.21-lts']]) {
+      sb.git(sb.dir, 'clone', '-q', '-b', branch, `https://github.com/Test/${name}.git`, sb.path(dir, name));
+    }
+    builds[name] = {
+      'master-1.20-lts': [{ oid: sb.git(c, 'rev-parse', 'origin/master-1.20-lts').trim(), runs: [ciRun(15 + 10 * i)] }],
+      'master-1.21-lts': [{ oid: sb.git(c, 'rev-parse', 'origin/master-1.21-lts').trim(), runs: [ciRun(16 + 10 * i)] }],
+    };
+  });
   const a = sb.path('work', 'ModA');
   sb.git(a, 'checkout', '-q', 'master-1.20-lts');
-  sb.commit(a, 'Use Mod-Compat', { 'gradle.properties': props('1.20.1', '1.0.0') + 'modcompat_version=1.20.1-1.0.0-10\n' });
+  sb.commit(a, 'Use Mod-Compat', { 'gradle.properties': props('1.20.1', '1.0.0') + deps.map(d => `${depKey(d)}=1.20.1-1.0.0-10\n`).join('') });
   sb.git(a, 'checkout', '-q', 'master-1.21-lts');
   sb.git(a, 'merge', '-q', '--no-edit', 'master-1.20-lts');
-  sb.commit(a, 'Use Mod-Compat on 1.21', { 'gradle.properties': props('1.21.1', '2.0.0') + 'modcompat_version=1.21.1-neoforge:1.0.0-11\n' });
+  sb.commit(a, 'Use Mod-Compat on 1.21', { 'gradle.properties': props('1.21.1', '2.0.0') + deps.map(d => `${depKey(d)}=1.21.1-neoforge:1.0.0-11\n`).join('') });
   sb.git(a, 'push', '-q', 'origin', 'master-1.20-lts', 'master-1.21-lts');
-  return {
-    'master-1.20-lts': [{ oid: sb.git(c, 'rev-parse', 'origin/master-1.20-lts').trim(), runs: [ciRun(15)] }],
-    'master-1.21-lts': [{ oid: sb.git(c, 'rev-parse', 'origin/master-1.21-lts').trim(), runs: [ciRun(16)] }],
-  };
+  return deps.length === 1 ? builds[deps[0]] : { repos: builds };
 }
 
 test('offers newer builds of dependencies on every released version, also the lowest', async () => {
@@ -584,7 +591,7 @@ test('offers newer builds of dependencies on every released version, also the lo
     // Start; 1.20: set Mod-Compat (default), bump; 1.21: skip Mod-Compat, bump.
     const r = chain(['ModA'], 'y\n\n\ns\n\n', github.env);
     assert.strictEqual(r.code, 0, r.out + r.err);
-    assert.match(r.out, /The newest build of Mod-Compat for master-1\.20-lts is 1\.1\.0-15 \(.*\), newer than modcompat_version 1\.20\.1-1\.0\.0-10\./);
+    assert.match(r.out, /Dependency builds for master-1\.20-lts:\n {2}modcompat_version {2}1\.20\.1-1\.0\.0-10 -> 1\.20\.1-1\.1\.0-15 \([0-9a-f]{7}\)\n/);
     assert.match(originProps('master-1.20-lts'), /^modcompat_version=1\.20\.1-1\.1\.0-15$/m);
     // A commit of its own on the lowest version, built with it.
     const mc20 = sb.path('mc20-lts', 'ModA');
@@ -592,7 +599,7 @@ test('offers newer builds of dependencies on every released version, also the lo
     assert.match(r.out, /1\.20-lts {2}released 1\.20\.1-1\.0\.1 \(patch\), bumped modcompat_version 1\.20\.1-1\.1\.0-15, build ok/);
     // On 1.21, the upmerge carried the update of 1.20 over and asked about it, so it isn't asked again.
     assert.match(r.out, /origin\/master-1\.20-lts updated Mod-Compat: modcompat_version/);
-    assert.ok(!/newer than modcompat_version 1\.21/.test(r.out), r.out);
+    assert.strictEqual(r.out.match(/Set this build\?/g).length, 2, r.out);
     assert.match(originProps('master-1.21-lts'), /^modcompat_version=1\.21\.1-neoforge:1\.0\.0-11$/m);
     assert.deepStrictEqual(originTags(), ['1.20.1-1.0.0', '1.20.1-1.0.1', '1.21.1-2.0.0', '1.21.1-2.0.1']);
   } finally {
@@ -609,8 +616,8 @@ test("doesn't offer a dependency build that isn't newer, and puts a bump in the 
     // Start, bump 1.20, set Mod-Compat on 1.21 (default), bump 1.21.
     const r = chain(['ModA'], 'y\n\n\n\n', github.env);
     assert.strictEqual(r.code, 0, r.out + r.err);
-    assert.ok(!r.out.includes('newer than modcompat_version 1.20'), r.out);
-    assert.match(r.out, /The newest build of Mod-Compat for master-1\.21-lts is 1\.0\.0-16 \(.*\), newer than modcompat_version 1\.21\.1-neoforge:1\.0\.0-11\./);
+    assert.ok(!r.out.includes('Dependency builds for master-1.20-lts'), r.out);
+    assert.match(r.out, /Dependency builds for master-1\.21-lts:\n {2}modcompat_version {2}1\.21\.1-neoforge:1\.0\.0-11 -> 1\.21\.1-neoforge:1\.0\.0-16 \([0-9a-f]{7}\)\n/);
     assert.match(originProps('master-1.20-lts'), /^modcompat_version=1\.20\.1-1\.0\.0-10$/m);
     assert.match(originProps('master-1.21-lts'), /^modcompat_version=1\.21\.1-neoforge:1\.0\.0-16$/m);
     const mc21 = sb.path('mc21-lts', 'ModA');
@@ -621,6 +628,72 @@ test("doesn't offer a dependency build that isn't newer, and puts a bump in the 
   } finally {
     github.stop();
   }
+});
+
+test('asks once about the builds of all dependencies of a version, or one by one', async () => {
+  const github = await startGithub(setupNewerDep({ deps: ['Mod-Compat', 'Mod-Core'] }));
+  try {
+    // Start; 1.20: set all (default), bump; 1.21: pick one by one, set Mod-Compat, skip Mod-Core, bump.
+    const r = chain(['ModA'], 'y\n\n\np\n\ns\n\n', github.env);
+    assert.strictEqual(r.code, 0, r.out + r.err);
+    assert.match(r.out, new RegExp('Dependency builds for master-1\\.20-lts:\\n'
+      + ' {2}modcompat_version {2}1\\.20\\.1-1\\.0\\.0-10 -> 1\\.20\\.1-1\\.1\\.0-15 \\([0-9a-f]{7}\\)\\n'
+      + ' {2}modcore_version {4}1\\.20\\.1-1\\.0\\.0-10 -> 1\\.20\\.1-1\\.1\\.0-25 \\([0-9a-f]{7}\\)\\n'
+      + 'Set these builds\\? \\[y\\]es, set all / .*\\(default: y\\)'));
+    assert.strictEqual(r.out.match(/Set these builds\?/g).length, 2, r.out);
+    const mc20 = sb.path('mc20-lts', 'ModA');
+    assert.strictEqual(sb.git(mc20, 'log', '-1', '--skip=1', '--format=%B').trim(),
+      'Bump dependency versions\n\n* modcompat_version to 1.20.1-1.1.0-15\n* modcore_version to 1.20.1-1.1.0-25');
+    assert.match(originProps('master-1.20-lts'), /^modcompat_version=1\.20\.1-1\.1\.0-15\nmodcore_version=1\.20\.1-1\.1\.0-25$/m);
+    // On 1.21, both came from the upmerge.
+    assert.match(r.out, /\(default: y\) p\n(.*\n)*?modcompat_version on master-1\.21-lts is 1\.21\.1-neoforge:1\.0\.0-11\./);
+    assert.match(originProps('master-1.21-lts'), /^modcompat_version=1\.21\.1-neoforge:1\.1\.0-16\nmodcore_version=1\.21\.1-neoforge:1\.0\.0-11$/m);
+    assert.match(log(), /origin\/master-1\.20-lts also changed modcore_version \(1\.20\.1-1\.0\.0-10 -> 1\.20\.1-1\.1\.0-25\), which were not carried over/);
+  } finally {
+    github.stop();
+  }
+});
+
+test('commits the bumps of an earlier run whose commit was refused', async () => {
+  const github = await startGithub(setupNewerDep());
+  // A commit-msg hook that refuses commits while CC_TEST_REFUSE_COMMIT is set.
+  const hooks = sb.path('hooks');
+  sb.write(path.join(hooks, 'commit-msg'), '#!/bin/sh\nif [ -n "$CC_TEST_REFUSE_COMMIT" ]; then echo "Error: refused"; exit 1; fi\n');
+  fs.chmodSync(path.join(hooks, 'commit-msg'), 0o755);
+  fs.appendFileSync(sb.env.GIT_CONFIG_GLOBAL, `[core]\n\thooksPath = ${hooks}\n`);
+  try {
+    // Start, set Mod-Compat (default): the commit is refused.
+    const r1 = chain(['ModA'], 'y\n\n', { ...github.env, CC_TEST_REFUSE_COMMIT: '1' });
+    assert.notStrictEqual(r1.code, 0, r1.out + r1.err);
+    assert.match(r1.out + r1.err, /Error: refused/);
+    // Start, bump 1.20; 1.21: skip Mod-Compat, bump. Nothing to ask about on 1.20 any more.
+    const r2 = chain(['ModA'], 'y\n\ns\n\n', github.env);
+    assert.strictEqual(r2.code, 0, r2.out + r2.err);
+    assert.ok(!r2.out.includes('Dependency builds for master-1.20-lts'), r2.out);
+    const mc20 = sb.path('mc20-lts', 'ModA');
+    assert.match(sb.git(mc20, 'log', '--format=%s', '-3'), /^Bump mod version\nBump modcompat_version to 1\.20\.1-1\.1\.0-15\nUse Mod-Compat\n/);
+    assert.doesNotMatch(sb.git(mc20, 'show', '--format=', 'HEAD', '--', 'gradle.properties'), /^[+-]modcompat_version/m);
+    assert.match(originProps('master-1.20-lts'), /^modcompat_version=1\.20\.1-1\.1\.0-15$/m);
+  } finally {
+    github.stop();
+  }
+});
+
+test('keeps the subject of a dependency bump commit within 50 chars and its lines within 72', () => {
+  assert.strictEqual(bumpMessage([{ key: 'modcompat_version', to: '1.20.1-1.1.0-15' }]), 'Bump modcompat_version to 1.20.1-1.1.0-15');
+  assert.strictEqual(bumpMessage([{ key: 'integratedterminalscompat_version', to: '26.1.2-neoforge:1.1.0-190' }]),
+    'Bump integratedterminalscompat_version\n\n* integratedterminalscompat_version to 26.1.2-neoforge:1.1.0-190');
+  const message = bumpMessage([
+    { key: 'commoncapabilities_version', to: '2.12.2-492' },
+    { key: 'cyclopscore_version', to: '1.31.1-1409' },
+    { key: 'integrateddynamics_version', to: '1.40.5-2747' },
+    { key: 'integratedtunnels_version', to: '1.13.4-951' },
+  ]);
+  assert.strictEqual(message, 'Bump dependency versions\n\n'
+    + '* commoncapabilities_version to 2.12.2-492\n'
+    + '* cyclopscore_version to 1.31.1-1409\n'
+    + '* integrateddynamics_version to 1.40.5-2747\n'
+    + '* integratedtunnels_version to 1.13.4-951');
 });
 
 test('compares the versions of dependency builds', () => {
